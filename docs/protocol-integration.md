@@ -101,7 +101,8 @@ keyframe request if no frame completes for too long. It sends no NACKs on GFN's 
 - Player-owned control, microphone and profile calls: see `integration-input-timing-mic.md`.
 
 Keep input flowing or GFN treats the seat as idle. The collector nudges the mouse one pixel a second and
-sends `anti-afk-pulse` every minute.
+sends `anti-afk-pulse` every minute. The POP's own keepalive (protocol `docs/v2/keepalive.md`, `POPSW-29` and `POPSW-39`) sends F13
+plus a +1/-1 pixel mouse nudge after 60 s with no real input, and at once when GFN's 0x0103 idle warning arrives.
 
 ## Threads
 

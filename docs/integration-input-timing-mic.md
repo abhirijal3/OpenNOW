@@ -28,8 +28,10 @@ pending audio before the next enable.
   commands are 0x0202, 0x0207, 0x0203 version 3 (1 to 16 records), 0x0204, 0x020c, 0x0317, 0x0301, 0x0302 and
   0x0312; anything else, or a full queue (64), returns -1. A newer 0x0207 replaces an older one, and expired
   partial-channel items are dropped instead of blocking reliable ones.
-- `opennow_gfn_set_control_callback`: receives complete 0x0101, 0x0102, 0x0109 and 0x0112 commands from the
-  server, headers and versioned tails intact.
+- `opennow_gfn_set_control_callback`: receives complete 0x0101, 0x0102, 0x0103, 0x0109 and 0x0112 commands from the
+  server, headers and versioned tails intact. 0x0103 (termination timer: u32 type, u32 seconds left, little endian) was
+  added on 2026-11-28 (`POPSW-39`) so the POP sees GFN's idle warning (type 4) and can pulse at once; before, the
+  filter in `nvst_player::incoming_commands` dropped it and production session 4 ended idle with no warning in any log.
 - `opennow_gfn_player_profile` (40 bytes) and `opennow_gfn_player_timing` (12 bytes, the 0x0112 config):
   the server's latest enable or disable overrides the startup seed and survives a player takeover; a new
   session starts clean. Unknown display and decode stages are never invented by the library.

@@ -154,6 +154,8 @@ impl PlayerFeedback {
 }
 
 /// Split aggregated native commands without modifying headers or versioned tails.
+/// Termination timers (0x0103) pass too, so the POP sees GFN's idle warning.
+/// @rule POPSW-39
 pub fn incoming_commands(bytes: &[u8], mut deliver: impl FnMut(&[u8])) -> bool {
     let mut at = 0;
     while at < bytes.len() {
@@ -162,7 +164,7 @@ pub fn incoming_commands(bytes: &[u8], mut deliver: impl FnMut(&[u8])) -> bool {
         let end = at + 4 + len;
         if end > bytes.len() { return false; }
         let code = u16::from_le_bytes([bytes[at], bytes[at+1]]);
-        if matches!(code, 0x0101 | 0x0102 | 0x0109 | 0x0112) { deliver(&bytes[at..end]); }
+        if matches!(code, 0x0101 | 0x0102 | 0x0103 | 0x0109 | 0x0112) { deliver(&bytes[at..end]); }
         at = end;
     }
     true
@@ -254,6 +256,15 @@ mod tests {
         assert!(incoming_commands(&bytes, |b| out.push(b.to_vec())));
         assert_eq!(out, vec![one, two]);
         assert!(!incoming_commands(&bytes[..bytes.len()-1], |_| {}));
+    }
+    #[test]
+    fn popsw_39_idle_warning_timer_reaches_the_pop_and_unknown_commands_do_not() {
+        let mut timer = command(0x103, 8);
+        timer[4] = 4; timer[8] = 30;
+        let other = command(0x106, 4);
+        let bytes = [other, timer.clone()].concat(); let mut out = vec![];
+        assert!(incoming_commands(&bytes, |b| out.push(b.to_vec())));
+        assert_eq!(out, vec![timer]);
     }
     #[test]
     fn processing_v3_batch_is_bounded_and_uses_partial_reliability() {
