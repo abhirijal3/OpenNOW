@@ -30,6 +30,7 @@ use thiserror::Error;
 use super::nvst_microphone::{MICROPHONE_QUEUE_CAPACITY, MicrophoneQueue};
 use super::nvst_network::is_vpn_interface;
 use str0m::channel::ChannelId;
+use str0m::error::NetError;
 use str0m::config::Fingerprint;
 use str0m::format::{Codec, FormatParams};
 use str0m::media::{Frequency, MediaKind, Mid};
@@ -235,7 +236,6 @@ const STUN_MAGIC_COOKIE: u32 = 0x2112_a442;
 const STUN_BINDING_REQUEST: u16 = 0x0001;
 const STUN_BINDING_SUCCESS_RESPONSE: u16 = 0x0101;
 const STUN_ATTR_USERNAME: u16 = 0x0006;
-#[cfg(test)]
 const STUN_ATTR_PRIORITY: u16 = 0x0024;
 const STUN_ATTR_MESSAGE_INTEGRITY: u16 = 0x0008;
 const STUN_ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
@@ -5254,6 +5254,73 @@ fn handle_stun_datagram(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefusedDatagram {
+    StunRequestWithoutPriority,
+    StunMalformed,
+    NotMultiplexable,
+}
+
+/// Names the reason str0m refused a bundle datagram. A STUN Binding request that carries USERNAME and
+/// MESSAGE-INTEGRITY but no PRIORITY is not an ICE connectivity check (RFC 8445 section 7.1.1 requires PRIORITY in
+/// one), so str0m's parser refuses it; it is told apart from a STUN packet that is simply broken and from bytes that
+/// are not STUN, DTLS, RTP or RTCP at all. None of the three is about size.
+/// @rule POPSW-44
+fn classify_refused_datagram(datagram: &[u8], error: &NetError) -> RefusedDatagram {
+    let is_binding_request = looks_like_stun(datagram)
+        && datagram[..2] == STUN_BINDING_REQUEST.to_be_bytes()
+        && STUN_HEADER_LEN + usize::from(u16::from_be_bytes([datagram[2], datagram[3]])) == datagram.len();
+    if is_binding_request
+        && find_stun_attribute(datagram, STUN_ATTR_USERNAME).is_some()
+        && find_stun_attribute(datagram, STUN_ATTR_MESSAGE_INTEGRITY).is_some()
+        && find_stun_attribute(datagram, STUN_ATTR_PRIORITY).is_none()
+    {
+        return RefusedDatagram::StunRequestWithoutPriority;
+    }
+    match error {
+        NetError::Stun(_) => RefusedDatagram::StunMalformed,
+        _ => RefusedDatagram::NotMultiplexable,
+    }
+}
+
+/// The level, name and text of the line for a refused bundle datagram. A Binding request without PRIORITY is info,
+/// because three of them arrive at the start of every session while the stream runs cleanly; a broken STUN packet or
+/// unrecognized bytes are warnings.
+/// @rule POPSW-44
+fn refused_datagram_record(
+    datagram: &[u8],
+    error: &NetError,
+) -> (opennow_streamer_protocol::rlog::Level, &'static str, String) {
+    use opennow_streamer_protocol::rlog::Level;
+    let bytes = datagram.len();
+    match classify_refused_datagram(datagram, error) {
+        RefusedDatagram::StunRequestWithoutPriority => (
+            Level::Info,
+            "udp_stun_request_without_priority",
+            format!("bytes={bytes} next=drop_packet"),
+        ),
+        RefusedDatagram::StunMalformed => (
+            Level::Warn,
+            "udp_stun_rejected",
+            format!("error={error} bytes={bytes} next=drop_packet"),
+        ),
+        RefusedDatagram::NotMultiplexable => (
+            Level::Warn,
+            "udp_datagram_unrecognized",
+            format!("error={error} bytes={bytes} next=drop_packet"),
+        ),
+    }
+}
+
+/// Logs a refused bundle datagram under the name of its real reason. The packet is dropped in every case, as before.
+/// @rule POPSW-44
+fn log_refused_datagram(datagram: &[u8], error: &NetError) {
+    let (level, name, text) = refused_datagram_record(datagram, error);
+    if opennow_streamer_protocol::rlog::enabled(level) {
+        opennow_streamer_protocol::rlog::emit(level, name, format_args!("{text}"));
+    }
+}
+
 enum UdpReceiverCommand {
     SendText {
         text: opennow_streamer_protocol::text_input::UnicodeText,
@@ -7773,7 +7840,7 @@ fn run_nvst_webrtc_bundle(
                     let contents = match datagram[..length].try_into() {
                         Ok(value) => value,
                         Err(error) => {
-                            opennow_streamer_protocol::rlog!(Warn, "udp_packet_oversized", "error={error} next=drop_packet");
+                            log_refused_datagram(&datagram[..length], &error);
                             continue;
                         }
                     };
@@ -10218,6 +10285,83 @@ mod tests {
             handle_stun_datagram(&tampered, source, &credentials),
             StunDatagram::Invalid
         ));
+    }
+
+    fn refusal_of(datagram: &[u8]) -> NetError {
+        match str0m::net::DatagramRecv::try_from(datagram) {
+            Ok(_) => panic!("the stack accepted a datagram the test expected it to refuse"),
+            Err(error) => error,
+        }
+    }
+
+    /// POPSW-44: session 32 (2026-12-09, vultr-bom-1) logged three `udp_packet_oversized` warnings at the start,
+    /// each `STUN parse error: STUN packet missing priority`. The packet is a short authenticated Binding request
+    /// without PRIORITY, so it is named for what it is and logged at info, not warn.
+    #[test]
+    fn a_binding_request_without_priority_is_named_and_logged_at_info() {
+        use opennow_streamer_protocol::rlog::Level;
+        let credentials = stun_credentials();
+        let request = build_authenticated_stun_packet(
+            STUN_BINDING_REQUEST,
+            &[0x21; 12],
+            credentials.local_password.as_bytes(),
+            &[(STUN_ATTR_USERNAME, b"loc1:remote01".to_vec())],
+        );
+        let error = refusal_of(&request);
+        assert!(error.to_string().contains("missing priority"));
+        assert_eq!(
+            classify_refused_datagram(&request, &error),
+            RefusedDatagram::StunRequestWithoutPriority
+        );
+        let (level, name, text) = refused_datagram_record(&request, &error);
+        assert_eq!(level, Level::Info);
+        assert_eq!(name, "udp_stun_request_without_priority");
+        assert_eq!(text, format!("bytes={} next=drop_packet", request.len()));
+    }
+
+    /// POPSW-44: the same request with PRIORITY is an ICE check that the stack accepts, so it never reaches the log.
+    #[test]
+    fn a_binding_request_with_priority_is_not_refused() {
+        let credentials = stun_credentials();
+        let request = build_authenticated_stun_packet(
+            STUN_BINDING_REQUEST,
+            &[0x22; 12],
+            credentials.local_password.as_bytes(),
+            &[
+                (STUN_ATTR_USERNAME, b"loc1:remote01".to_vec()),
+                (STUN_ATTR_PRIORITY, 0x6e00_1eff_u32.to_be_bytes().to_vec()),
+            ],
+        );
+        assert!(str0m::net::DatagramRecv::try_from(request.as_slice()).is_ok());
+    }
+
+    /// POPSW-44: a STUN packet that is broken some other way (a Binding request with no integrity) stays a warning
+    /// under its own name, and bytes that are not STUN, DTLS, RTP or RTCP stay a warning under another.
+    #[test]
+    fn broken_stun_and_unrecognized_bytes_stay_warnings_under_their_own_names() {
+        use opennow_streamer_protocol::rlog::Level;
+        let mut no_integrity = vec![0x00, 0x01, 0x00, 0x00];
+        no_integrity.extend_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+        no_integrity.extend_from_slice(&[0x23; 12]);
+        let error = refusal_of(&no_integrity);
+        let (level, name, text) = refused_datagram_record(&no_integrity, &error);
+        assert_eq!((level, name), (Level::Warn, "udp_stun_rejected"));
+        assert!(text.contains("No message integrity") && text.contains("bytes=20"));
+
+        let unknown = [0x10_u8; 40];
+        let error = refusal_of(&unknown);
+        let (level, name, text) = refused_datagram_record(&unknown, &error);
+        assert_eq!((level, name), (Level::Warn, "udp_datagram_unrecognized"));
+        assert!(text.contains("Unknown datagram") && text.contains("bytes=40"));
+    }
+
+    /// POPSW-44: nothing about a datagram's size is refused on this path, so no refusal is called oversized. A
+    /// 1,472 byte RTP datagram, the largest an Ethernet MTU of 1,500 allows, is accepted.
+    #[test]
+    fn a_large_datagram_is_not_refused_for_its_size() {
+        let mut rtp = vec![0x80, 0x60, 0x00, 0x01];
+        rtp.resize(1_472, 0);
+        assert!(str0m::net::DatagramRecv::try_from(rtp.as_slice()).is_ok());
     }
 
     #[test]

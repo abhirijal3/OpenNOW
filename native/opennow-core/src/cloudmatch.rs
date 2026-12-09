@@ -1356,6 +1356,7 @@ fn requested_streaming_base(
                 .map(ToOwned::to_owned)
         })
         .unwrap_or_else(|| {
+            crate::gfn::log_fallback_if_in_effect(&auth.provider);
             let effective = crate::gfn::effective_provider_url(&auth.provider);
             if effective.trim().is_empty() {
                 DEFAULT_STREAMING_BASE.to_owned()
@@ -5047,6 +5048,29 @@ mod tests {
                 Some("networkType" | "ClientImeSupport" | "clientPhysicalResolution")
             ) && !entry["key"].as_str().unwrap().starts_with("latency@")
         }));
+    }
+
+    /// POPSW-45: a Digevo account on its latam-west fallback still goes to the region a POP sets (India for the
+    /// Mumbai and Butwal POPs), and only a call with no region takes the fallback.
+    #[test]
+    fn a_region_setting_wins_over_a_provider_fallback_url() {
+        let mut auth = conflict_auth();
+        auth.provider = crate::gfn::LoginProvider {
+            idp_id: "IsvVBA3Aj8KZ7gwwuRUhB6-tOF2o2F1wncD-XjYv100".to_owned(),
+            code: "DIG".to_owned(),
+            display_name: "Digevo".to_owned(),
+            streaming_service_url: "https://latam-west.dig.geforcenow.nvidiagrid.net/".to_owned(),
+            priority: 10,
+        };
+        let india = "https://ap-india.cloudmatchbeta.nvidiagrid.net/";
+        let with_region =
+            requested_streaming_base(&json!({}), &json!({"region": india}), &auth).unwrap();
+        assert_eq!(with_region.as_str(), india);
+        let without_region = requested_streaming_base(&json!({}), &json!({}), &auth).unwrap();
+        assert_eq!(
+            without_region.as_str(),
+            "https://latam-west.dig.geforcenow.nvidiagrid.net/"
+        );
     }
 
     #[test]

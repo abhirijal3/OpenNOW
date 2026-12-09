@@ -98,5 +98,15 @@ one `<name>: repeated N more times in 1 s` line. The code is `native/opennow-cor
 `native/opennow-streamer/crates/opennow-streamer-protocol/src/rlog.rs` (the same format as the protocol
 repo's `v2/src/rlog.c`); a test in each fails if any other file prints to stderr by hand, and
 `native/opennow-core/tests/core_log_levels.rs` runs the core and checks every stderr line has a level.
+
+Three lines were renamed or re-leveled on 2026-12-09 (`POPSW-44`, `POPSW-45`, from production sessions 29 to 32).
+The streamer's `udp_packet_oversized` is gone, because no refusal on the bundle socket is about size: a datagram
+str0m refuses is now `udp_stun_request_without_priority` (info: an authenticated STUN Binding request with no
+PRIORITY, which is not an ICE check and which GFN sends three times at the start of a session; the packet is still
+dropped), `udp_stun_rejected` (warn: any other broken STUN packet) or `udp_datagram_unrecognized` (warn: bytes that
+are not STUN, DTLS, RTP or RTCP). The core's `provider_fallback_used` is now written only when a CloudMatch call with
+no region of its own goes to a provider's fallback URL, with `reason=provider_host_has_no_dns`; listing the providers
+(which swaps in the fallback for Digevo, whose `prod.DIG` host has no DNS data outside Latin America) logs
+`provider_fallback_listed` at debug. A call with a region setting, which every POP has, takes the region.
 The streamer's counted line for a burst at the very end of a run is written by the next line after it,
 since the library has no exit hook.

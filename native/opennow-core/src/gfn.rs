@@ -105,7 +105,18 @@ impl LoginProvider {
     }
 
     fn normalize(mut self) -> Self {
+        let listed = self.streaming_service_url.trim().to_owned();
         self.streaming_service_url = effective_provider_url(&self);
+        if self.streaming_service_url != listed {
+            crate::rlog::rlog!(
+                Debug,
+                "provider_fallback_listed",
+                "provider={} listed={} fallback={}",
+                self.code,
+                listed,
+                self.streaming_service_url
+            );
+        }
         if !self.streaming_service_url.ends_with('/') {
             self.streaming_service_url.push('/');
         }
@@ -139,17 +150,47 @@ fn effective_provider_url_with(
         provider.idp_id == entry.idp_id && host.eq_ignore_ascii_case(entry.stale_host)
     });
     match fallback {
-        Some(entry) if !resolves(&host) => {
-            crate::rlog::rlog!(
-                Warn,
-                "provider_fallback_used",
-                "provider={} reason=discovery_unreachable fallback={}",
-                provider.code,
-                entry.fallback_url
-            );
-            entry.fallback_url.to_owned()
-        }
+        Some(entry) if !resolves(&host) => entry.fallback_url.to_owned(),
         _ => raw.to_owned(),
+    }
+}
+
+/// The fallback URL a provider is using in place of its geo-steered `prod.*` host, or `None` when it is on the host
+/// discovery advertised. Listing the providers swaps the URL in (the DIG host has no DNS data outside Latin America),
+/// so a session that reaches CloudMatch with this provider has a fallback in effect even though no lookup fails then.
+/// @rule POPSW-45
+pub(crate) fn fallback_in_effect(provider: &LoginProvider) -> Option<&'static str> {
+    let host = url::Url::parse(provider.streaming_service_url.trim())
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_default();
+    PROVIDER_FALLBACKS.iter().find_map(|entry| {
+        let fallback_host = url::Url::parse(entry.fallback_url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .unwrap_or_default();
+        (provider.idp_id == entry.idp_id && host.eq_ignore_ascii_case(&fallback_host))
+            .then_some(entry.fallback_url)
+    })
+}
+
+/// The text of the warning for a provider whose fallback URL is in effect, or `None` when none is.
+/// @rule POPSW-45
+pub(crate) fn fallback_warning_text(provider: &LoginProvider) -> Option<String> {
+    fallback_in_effect(provider).map(|fallback| {
+        format!(
+            "provider={} reason=provider_host_has_no_dns region_setting=unset fallback={}",
+            provider.code, fallback
+        )
+    })
+}
+
+/// Warns when a CloudMatch session call has no region of its own and so goes to a provider's fallback URL. A call with
+/// a region (every POP sets one) never reaches this, and listing providers only logs at debug.
+/// @rule POPSW-45
+pub(crate) fn log_fallback_if_in_effect(provider: &LoginProvider) {
+    if let Some(text) = fallback_warning_text(provider) {
+        crate::rlog::rlog!(Warn, "provider_fallback_used", "{}", text);
     }
 }
 

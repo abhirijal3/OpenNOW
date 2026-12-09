@@ -1505,6 +1505,59 @@ fn digevo_unreachable_discovery_endpoint_falls_back_to_latam_west() {
     );
 }
 
+fn digevo_provider(url: &str) -> LoginProvider {
+    LoginProvider {
+        idp_id: PROVIDER_FALLBACKS[0].idp_id.to_owned(),
+        code: "DIG".to_owned(),
+        display_name: "Digevo".to_owned(),
+        streaming_service_url: url.to_owned(),
+        priority: 10,
+    }
+}
+
+/// POPSW-45: session 32 (2026-12-09, vultr-bom-1, rig zone India) logged `provider_fallback_used provider=DIG
+/// reason=discovery_unreachable` at every start. Listing the providers swapped the DIG URL for the latam-west one,
+/// although the session used the NVIDIA provider with an India region. A warning is only worth printing for a provider
+/// whose fallback a session call really goes to, so NVIDIA and a Digevo still on its advertised host have none.
+#[test]
+fn only_a_provider_on_its_fallback_url_has_a_fallback_warning() {
+    let on_fallback = digevo_provider("https://latam-west.dig.geforcenow.nvidiagrid.net/");
+    assert_eq!(
+        fallback_warning_text(&on_fallback).as_deref(),
+        Some("provider=DIG reason=provider_host_has_no_dns region_setting=unset fallback=https://latam-west.dig.geforcenow.nvidiagrid.net/")
+    );
+    assert_eq!(
+        fallback_in_effect(&on_fallback),
+        Some("https://latam-west.dig.geforcenow.nvidiagrid.net/")
+    );
+    assert_eq!(
+        fallback_warning_text(&digevo_provider("https://prod.DIG.geforcenow.nvidiagrid.net/")),
+        None
+    );
+    assert_eq!(
+        fallback_warning_text(&digevo_provider("https://latam-north.dig.geforcenow.nvidiagrid.net/")),
+        None
+    );
+    assert_eq!(fallback_warning_text(&LoginProvider::default_nvidia()), None);
+    let other_idp = LoginProvider {
+        idp_id: "someone-else".to_owned(),
+        ..on_fallback
+    };
+    assert_eq!(fallback_warning_text(&other_idp), None);
+}
+
+/// POPSW-45: the only place a warning named `provider_fallback_used` is written is the session call path, never
+/// provider listing or the URL decision itself, and the old reason word that blamed discovery is gone.
+#[test]
+fn the_fallback_warning_is_written_in_one_place_and_the_misleading_reason_is_gone() {
+    let gfn = include_str!("../gfn.rs");
+    let cloudmatch = include_str!("../cloudmatch.rs");
+    assert_eq!(gfn.matches("\"provider_fallback_used\"").count(), 1);
+    assert_eq!(cloudmatch.matches("\"provider_fallback_used\"").count(), 0);
+    assert!(!gfn.contains("discovery_unreachable"));
+    assert!(!cloudmatch.contains("discovery_unreachable"));
+}
+
 #[test]
 fn create_posts_the_cloudmatch_body_built_from_the_caller_launch_params() {
     let cases = [
