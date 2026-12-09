@@ -37,6 +37,9 @@ pub fn native_route(bytes: &[u8]) -> Result<NativeRoute, &'static str> {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Rejection { Invalid, Inactive, Full }
+
 #[derive(Debug)]
 struct QueuedControl { bytes: Vec<u8>, route: NativeRoute, queued: Instant, lifetime: Duration }
 
@@ -46,16 +49,26 @@ struct QueuedControl { bytes: Vec<u8>, route: NativeRoute, queued: Instant, life
 pub struct PlayerFeedbackCounts {
     pub accepted: u64,
     pub rejected: u64,
+    pub rejected_invalid: u64,
+    pub rejected_inactive: u64,
+    pub rejected_full: u64,
     pub sent_reliable: u64,
     pub sent_partial: u64,
     pub expired: u64,
     pub send_failed: u64,
+    pub queue_depth: u64,
+    pub queue_reliable: u64,
+    pub active: u64,
+    pub generation: u64,
 }
 
 #[derive(Debug, Default)]
 struct Counters {
     accepted: AtomicU64,
     rejected: AtomicU64,
+    rejected_invalid: AtomicU64,
+    rejected_inactive: AtomicU64,
+    rejected_full: AtomicU64,
     sent_reliable: AtomicU64,
     sent_partial: AtomicU64,
     expired: AtomicU64,
@@ -96,29 +109,52 @@ impl PlayerFeedback {
         self.enqueue_deadline(bytes, now, PARTIAL_LIFETIME)
     }
     pub fn enqueue_deadline(&self, bytes: &[u8], now: Instant, lifetime: Duration) -> Result<(), &'static str> {
-        let result = self.enqueue_checked(bytes, now, lifetime);
-        let counter = if result.is_ok() { &self.counters.accepted } else { &self.counters.rejected };
-        counter.fetch_add(1, Ordering::Relaxed);
-        result
+        match self.enqueue_checked(bytes, now, lifetime) {
+            Ok(()) => {
+                self.counters.accepted.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Err((why, message)) => {
+                self.counters.rejected.fetch_add(1, Ordering::Relaxed);
+                let counter = match why {
+                    Rejection::Invalid => &self.counters.rejected_invalid,
+                    Rejection::Inactive => &self.counters.rejected_inactive,
+                    Rejection::Full => &self.counters.rejected_full,
+                };
+                counter.fetch_add(1, Ordering::Relaxed);
+                Err(message)
+            }
+        }
     }
-    fn enqueue_checked(&self, bytes: &[u8], now: Instant, lifetime: Duration) -> Result<(), &'static str> {
-        if lifetime.is_zero() || lifetime > Duration::from_millis(84) { return Err("invalid feedback lifetime"); }
-        let route = native_route(bytes)?;
+    fn enqueue_checked(&self, bytes: &[u8], now: Instant, lifetime: Duration) -> Result<(), (Rejection, &'static str)> {
+        if lifetime.is_zero() || lifetime > Duration::from_millis(84) { return Err((Rejection::Invalid, "invalid feedback lifetime")); }
+        let route = native_route(bytes).map_err(|message| (Rejection::Invalid, message))?;
         let mut queue = self.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !self.active() { return Err("player feedback is not active"); }
+        if !self.active() { return Err((Rejection::Inactive, "player feedback is not active")); }
         // Periodic video QoS supersedes its older sample. Reliable audio preserves order.
         if bytes[..2] == [7, 2] {
             queue.retain(|q| q.bytes[..2] != [7, 2]);
         }
-        if queue.len() >= CAPACITY { return Err("player feedback queue full"); }
+        if queue.len() >= CAPACITY { return Err((Rejection::Full, "player feedback queue full")); }
         queue.push_back(QueuedControl {bytes: bytes.to_vec(), route, queued: now, lifetime});
         Ok(())
     }
     pub fn counts(&self) -> PlayerFeedbackCounts {
         let c = &self.counters;
+        let (queue_depth, queue_reliable) = {
+            let queue = self.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (queue.len() as u64, queue.iter().filter(|q| q.route == NativeRoute::Reliable).count() as u64)
+        };
         PlayerFeedbackCounts {
             accepted: c.accepted.load(Ordering::Relaxed),
             rejected: c.rejected.load(Ordering::Relaxed),
+            rejected_invalid: c.rejected_invalid.load(Ordering::Relaxed),
+            rejected_inactive: c.rejected_inactive.load(Ordering::Relaxed),
+            rejected_full: c.rejected_full.load(Ordering::Relaxed),
+            queue_depth,
+            queue_reliable,
+            active: u64::from(self.active()),
+            generation: self.generation(),
             sent_reliable: c.sent_reliable.load(Ordering::Relaxed),
             sent_partial: c.sent_partial.load(Ordering::Relaxed),
             expired: c.expired.load(Ordering::Relaxed),
@@ -197,6 +233,46 @@ mod tests {
         let c = f.counts();
         assert_eq!((c.accepted, c.rejected), (2, 2));
         assert_eq!((c.sent_reliable, c.sent_partial, c.send_failed, c.expired), (1, 0, 1, 1));
+    }
+    /// POPSW-50: session 30 (2026-12-09, vultr-bom-1) had a break in Mumbai's control path to GFN with
+    /// `send_failed` climbing by about 93 a second and no way to tell why. A reliable command that cannot be sent
+    /// stays queued, so a stuck channel fills the queue to 64 and every later command is refused as full. The
+    /// counters must say that: queue depth and reliable depth at 64, `rejected_full` rising, and the old
+    /// `rejected` total equal to the sum of the three reasons.
+    #[test]
+    fn popsw_50_a_stuck_reliable_channel_shows_as_a_full_queue_and_full_rejections() {
+        let f = PlayerFeedback::default();
+        let now = Instant::now();
+        f.set_active(true);
+        for _ in 0..CAPACITY { f.enqueue(&command(0x202, 124), now).unwrap(); }
+        for _ in 0..10 {
+            assert_eq!(f.flush(now, |_, _| false), 0);
+            assert!(f.enqueue(&command(0x301, 24), now).is_err());
+        }
+        let c = f.counts();
+        assert_eq!((c.queue_depth, c.queue_reliable), (CAPACITY as u64, CAPACITY as u64));
+        assert_eq!((c.accepted, c.rejected_full, c.rejected_inactive, c.rejected_invalid), (CAPACITY as u64, 10, 0, 0));
+        assert_eq!(c.rejected, c.rejected_invalid + c.rejected_inactive + c.rejected_full);
+        assert_eq!((c.sent_reliable, c.sent_partial, c.active), (0, 0, 1));
+        assert_eq!(c.send_failed, 10 * 8);
+        while f.counts().queue_depth > 0 { assert!(f.flush(now, |_, _| true) > 0); }
+        assert_eq!(f.counts().sent_reliable, CAPACITY as u64);
+    }
+    /// POPSW-50: each way a command is refused has its own counter.
+    #[test]
+    fn popsw_50_every_refusal_reason_has_its_own_counter() {
+        let f = PlayerFeedback::default();
+        let now = Instant::now();
+        assert!(f.enqueue(&command(0x204, 102), now).is_err());
+        f.set_active(true);
+        assert!(f.enqueue(&command(0xffff, 8), now).is_err());
+        assert!(f.enqueue_deadline(&command(0x204, 102), now, Duration::ZERO).is_err());
+        assert!(f.enqueue_deadline(&command(0x204, 102), now, Duration::from_millis(85)).is_err());
+        f.set_active(false);
+        assert!(f.enqueue(&command(0x204, 102), now).is_err());
+        let c = f.counts();
+        assert_eq!((c.rejected_inactive, c.rejected_invalid, c.rejected_full, c.rejected), (2, 3, 0, 5));
+        assert_eq!((c.accepted, c.active, c.queue_depth), (0, 0, 0));
     }
     #[test]
     fn nack_state_and_slow_decoder_request_go_reliable() {

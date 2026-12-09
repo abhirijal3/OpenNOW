@@ -100,6 +100,39 @@ int32_t opennow_gfn_player_profile(OpennowGfn *gfn, uint8_t *out, size_t cap);
 uint32_t opennow_gfn_upstream_rtt_us(OpennowGfn *gfn);
 int32_t opennow_gfn_send_control_deadline(OpennowGfn *gfn, const uint8_t *bytes, size_t len, uint32_t lifetime_us);
 
+/* Player feedback counters (POPSW-50), cumulative since the handle was created except the two queue fields, which are
+ * the values at the moment of the call. send_* count every call to opennow_gfn_send_control and
+ * opennow_gfn_send_control_deadline by how it ended: calls = ok + bad_args + busy (engine lock held) + no_engine +
+ * no_session (no stream yet) + refused (the player queue said no; the rejected_* fields say why). The remaining
+ * fields are the player queue's own and are read with a try-lock: player_valid is 0, and they are zero, when the engine
+ * was busy or has no session. accepted = sent_reliable + sent_partial + expired + still queued + dropped on takeover;
+ * send_failed counts attempts to put a queued command on the SCTP channel that failed, so it can exceed accepted when a
+ * reliable command stays queued and is retried. */
+typedef struct {
+    uint64_t send_calls;
+    uint64_t send_ok;
+    uint64_t send_bad_args;
+    uint64_t send_busy;
+    uint64_t send_no_engine;
+    uint64_t send_no_session;
+    uint64_t send_refused;
+    uint64_t player_valid;
+    uint64_t player_active;
+    uint64_t player_generation;
+    uint64_t accepted;
+    uint64_t rejected_invalid;
+    uint64_t rejected_inactive;
+    uint64_t rejected_full;
+    uint64_t sent_reliable;
+    uint64_t sent_partial;
+    uint64_t expired;
+    uint64_t send_failed;
+    uint64_t queue_depth;
+    uint64_t queue_reliable;
+} OpennowGfnFeedbackStats;
+/* 0 when out was filled, -1 for a NULL handle or out. */
+int32_t opennow_gfn_player_feedback_stats(OpennowGfn *gfn, OpennowGfnFeedbackStats *out);
+
 /**
  * Queues input for the active session. Safe from any thread. Returns 0, or -1
  * for a NULL handle or pad.

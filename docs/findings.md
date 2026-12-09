@@ -49,3 +49,7 @@ Nothing in this repo was changed in the round. The POP's per stream CPU profile 
 
 `incoming_commands` passed only 0x0101, 0x0102, 0x0109 and 0x0112 to the embedder, so GFN's 0x0103 termination timers, including the type 4 idle warning, never left the library. Production session 4 ended about 250 s after the last real input with no warning in any log. Fixed (`POPSW-39`): 0x0103 is forwarded. 0x0104 and 0x0105 (the implied-type timers) are still dropped; the host was never seen sending them, but if it ever does the POP will be blind again, so a capture that shows them is worth a one-line follow-up.
 
+### 2026-12-09 (Claude, player feedback counters)
+
+- `send_failed` in `nvst_player.rs` counts attempts, not commands: a reliable command that cannot be sent stays queued and is retried every flush (up to 8 per flush), which is why session 30's counter climbed by about 93 a second. It also hides which SCTP error it was. Worth keeping the last send error text per channel and counting errors by kind. Not done.
+- `opennow_gfn_set_audio_callback`, `set_control_callback` and `set_player_feedback` still use a blocking `lock()` on the engine, while every send and the new stats call use `try_lock`. A long `handle()` call (session start) can therefore stall those three and make the sends count as `send_busy`. Not measured.

@@ -7345,10 +7345,15 @@ fn run_nvst_webrtc_bundle(
                 control_reports.last_qos_report.bandwidth.jitter_us,
             );
             let player = feedback.player.counts();
-            opennow_streamer_protocol::rlog!(Debug, "player_feedback_stats", "active={} accepted={} rejected={} sent_reliable={} sent_partial={} expired={} send_failed={} partial_open={}",
+            opennow_streamer_protocol::rlog!(Debug, "player_feedback_stats", "active={} accepted={} rejected={} rejected_invalid={} rejected_inactive={} rejected_full={} queue_depth={} queue_reliable={} sent_reliable={} sent_partial={} expired={} send_failed={} partial_open={}",
                 feedback.player.active(),
                 player.accepted,
                 player.rejected,
+                player.rejected_invalid,
+                player.rejected_inactive,
+                player.rejected_full,
+                player.queue_depth,
+                player.queue_reliable,
                 player.sent_reliable,
                 player.sent_partial,
                 player.expired,

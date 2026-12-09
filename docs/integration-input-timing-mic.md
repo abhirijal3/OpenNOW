@@ -28,6 +28,18 @@ pending audio before the next enable.
   commands are 0x0202, 0x0207, 0x0203 version 3 (1 to 16 records), 0x0204, 0x020c, 0x0317, 0x0301, 0x0302 and
   0x0312; anything else, or a full queue (64), returns -1. A newer 0x0207 replaces an older one, and expired
   partial-channel items are dropped instead of blocking reliable ones.
+- `opennow_gfn_player_feedback_stats(out)` (`POPSW-50`, 2026-12-09): fills an `OpennowGfnFeedbackStats` with what became of
+  every command handed to the two send calls. `send_calls` splits into `send_ok`, `send_bad_args`, `send_busy` (engine
+  lock held, the call never waits), `send_no_engine`, `send_no_session` and `send_refused`; for a refusal the player
+  queue's `rejected_invalid`, `rejected_inactive` and `rejected_full` say why, `queue_depth` and `queue_reliable` show how
+  full the queue is, and `sent_reliable`, `sent_partial`, `expired` and `send_failed` show what the SCTP channels did.
+  The send counters need no lock. The player counters are read with a try-lock, so `player_valid` is 0 (and they are
+  zero) when the engine was busy or has no session. Why it exists: in production session 30 (2026-12-09) Mumbai's sends
+  to GFN failed at about 93 a second for a long stretch and nothing said which of these reasons it was. A reliable
+  command that cannot be sent stays queued, so a stuck reliable channel fills the 64 slots and refuses everything after,
+  which shows as `queue_depth` 64 and `rejected_full` rising. The protocol POP prints these in its `relay_counters`
+  line (`protocol/docs/v2/relay-counters.md`, `POPSW-50`). Tests: `popsw_50_*` in `opennow-gfn`, `opennow-streamer-core`
+  and `opennow-streamer-transport`. Not done: no per-reason split of `send_failed` (the SCTP error is not kept).
 - `opennow_gfn_set_control_callback`: receives complete 0x0101, 0x0102, 0x0103, 0x0109 and 0x0112 commands from the
   server, headers and versioned tails intact. 0x0103 (termination timer: u32 type, u32 seconds left, little endian) was
   added on 2026-11-28 (`POPSW-39`) so the POP sees GFN's idle warning (type 4) and can pulse at once; before, the

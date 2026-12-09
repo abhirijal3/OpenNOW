@@ -3,10 +3,11 @@
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use opennow_streamer_core::{CapturedInput, CapturedInputQueue, EncodedMediaFrame, Engine};
+use opennow_streamer_core::{CapturedInput, CapturedInputQueue, EncodedMediaFrame, Engine, NO_ACTIVE_NVST_SESSION};
 use opennow_streamer_protocol::Command;
 use serde_json::{Value, json};
 
@@ -100,11 +101,125 @@ impl Callbacks {
     }
 }
 
+/// What happened to every player command handed to `opennow_gfn_send_control` and
+/// `opennow_gfn_send_control_deadline`, counted before the engine is reached so that a busy engine or a
+/// missing session shows up too.
+/// @rule POPSW-50
+#[derive(Default)]
+struct SendCounters {
+    calls: AtomicU64,
+    ok: AtomicU64,
+    bad_args: AtomicU64,
+    busy: AtomicU64,
+    no_engine: AtomicU64,
+    no_session: AtomicU64,
+    refused: AtomicU64,
+}
+
+/// The counters `opennow_gfn_player_feedback_stats` fills in. Every field is cumulative since the handle was created
+/// (the queue fields are the values at the moment of the call), so a reader takes differences between two calls.
+/// @rule POPSW-50
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OpennowGfnFeedbackStats {
+    pub send_calls: u64,
+    pub send_ok: u64,
+    pub send_bad_args: u64,
+    pub send_busy: u64,
+    pub send_no_engine: u64,
+    pub send_no_session: u64,
+    pub send_refused: u64,
+    pub player_valid: u64,
+    pub player_active: u64,
+    pub player_generation: u64,
+    pub accepted: u64,
+    pub rejected_invalid: u64,
+    pub rejected_inactive: u64,
+    pub rejected_full: u64,
+    pub sent_reliable: u64,
+    pub sent_partial: u64,
+    pub expired: u64,
+    pub send_failed: u64,
+    pub queue_depth: u64,
+    pub queue_reliable: u64,
+}
+
 pub struct OpennowGfn {
     engine: Mutex<Option<Engine>>,
+    sends: SendCounters,
     input: Arc<CapturedInputQueue>,
     callbacks: Callbacks,
     workers: Vec<JoinHandle<()>>,
+}
+
+impl OpennowGfn {
+    /// Runs one player command through the engine and counts how the call ended.
+    /// @rule POPSW-50
+    fn send_counted(
+        &self,
+        bytes: *const u8,
+        len: usize,
+        send: impl FnOnce(&Engine, &[u8]) -> Result<(), String>,
+    ) -> i32 {
+        let c = &self.sends;
+        c.calls.fetch_add(1, Ordering::Relaxed);
+        if bytes.is_null() || !(4..=768).contains(&len) {
+            c.bad_args.fetch_add(1, Ordering::Relaxed);
+            return -1;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(bytes, len) };
+        let Ok(guard) = self.engine.try_lock() else {
+            c.busy.fetch_add(1, Ordering::Relaxed);
+            return -1;
+        };
+        let Some(engine) = guard.as_ref() else {
+            c.no_engine.fetch_add(1, Ordering::Relaxed);
+            return -1;
+        };
+        match send(engine, bytes) {
+            Ok(()) => {
+                c.ok.fetch_add(1, Ordering::Relaxed);
+                0
+            }
+            Err(message) => {
+                let counter = if message == NO_ACTIVE_NVST_SESSION { &c.no_session } else { &c.refused };
+                counter.fetch_add(1, Ordering::Relaxed);
+                -1
+            }
+        }
+    }
+
+    /// The counters as `opennow_gfn_player_feedback_stats` reports them.
+    /// @rule POPSW-50
+    fn feedback_stats(&self) -> OpennowGfnFeedbackStats {
+        let c = &self.sends;
+        let mut stats = OpennowGfnFeedbackStats {
+            send_calls: c.calls.load(Ordering::Relaxed),
+            send_ok: c.ok.load(Ordering::Relaxed),
+            send_bad_args: c.bad_args.load(Ordering::Relaxed),
+            send_busy: c.busy.load(Ordering::Relaxed),
+            send_no_engine: c.no_engine.load(Ordering::Relaxed),
+            send_no_session: c.no_session.load(Ordering::Relaxed),
+            send_refused: c.refused.load(Ordering::Relaxed),
+            ..OpennowGfnFeedbackStats::default()
+        };
+        let Ok(guard) = self.engine.try_lock() else { return stats; };
+        let Some(p) = guard.as_ref().and_then(Engine::player_feedback_counts) else { return stats; };
+        stats.player_valid = 1;
+        stats.player_active = p.active;
+        stats.player_generation = p.generation;
+        stats.accepted = p.accepted;
+        stats.rejected_invalid = p.rejected_invalid;
+        stats.rejected_inactive = p.rejected_inactive;
+        stats.rejected_full = p.rejected_full;
+        stats.sent_reliable = p.sent_reliable;
+        stats.sent_partial = p.sent_partial;
+        stats.expired = p.expired;
+        stats.send_failed = p.send_failed;
+        stats.queue_depth = p.queue_depth;
+        stats.queue_reliable = p.queue_reliable;
+        stats
+    }
 }
 
 fn spawn_media_worker(frames: Receiver<EncodedMediaFrame>, callbacks: Callbacks) -> JoinHandle<()> {
@@ -183,6 +298,7 @@ pub unsafe extern "C" fn opennow_gfn_create(
     ];
     Box::into_raw(Box::new(OpennowGfn {
         engine: Mutex::new(Some(engine)),
+        sends: SendCounters::default(),
         input,
         callbacks,
         workers,
@@ -261,12 +377,7 @@ pub unsafe extern "C" fn opennow_gfn_set_player_feedback(gfn: *mut OpennowGfn, e
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn opennow_gfn_send_control(gfn: *mut OpennowGfn, bytes: *const u8, len: usize) -> i32 {
     let Some(gfn) = (unsafe { gfn.as_ref() }) else { return -1; };
-    if bytes.is_null() || !(4..=768).contains(&len) { return -1; }
-    let bytes = unsafe { std::slice::from_raw_parts(bytes, len) };
-    let Ok(guard) = gfn.engine.try_lock() else { return -1; };
-    match guard.as_ref().and_then(|e| e.send_native_control(bytes).ok()) {
-        Some(()) => 0, None => -1,
-    }
+    gfn.send_counted(bytes, len, |e, b| e.send_native_control(b))
 }
 
 /// Returns the negotiated whole video UDP size, or zero until a supported relay session is prepared.
@@ -307,12 +418,21 @@ pub unsafe extern "C" fn opennow_gfn_upstream_rtt_us(gfn: *mut OpennowGfn) -> u3
 pub unsafe extern "C" fn opennow_gfn_send_control_deadline(gfn: *mut OpennowGfn,
     bytes: *const u8, len: usize, lifetime_us: u32) -> i32 {
     let Some(gfn) = (unsafe { gfn.as_ref() }) else { return -1; };
-    if bytes.is_null() || !(4..=768).contains(&len) { return -1; }
-    let bytes = unsafe { std::slice::from_raw_parts(bytes, len) };
-    let Ok(guard) = gfn.engine.try_lock() else { return -1; };
-    match guard.as_ref().and_then(|e| e.send_native_control_deadline(bytes, lifetime_us).ok()) {
-        Some(()) => 0, None => -1,
-    }
+    gfn.send_counted(bytes, len, |e, b| e.send_native_control_deadline(b, lifetime_us))
+}
+
+/// Fills `out` with the player feedback counters: what the POP handed to `opennow_gfn_send_control` and
+/// `opennow_gfn_send_control_deadline` and how each call ended, then what the player's queue did with the accepted
+/// commands. The send counters never need the engine. The player counters need it for an instant and are read with a
+/// try-lock, so `player_valid` is 0 when the engine was busy or has no session yet, and those fields are then zero.
+/// Returns 0 when `out` was filled, -1 for a NULL handle or NULL `out`.
+/// @rule POPSW-50
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn opennow_gfn_player_feedback_stats(gfn: *mut OpennowGfn, out: *mut OpennowGfnFeedbackStats) -> i32 {
+    let Some(gfn) = (unsafe { gfn.as_ref() }) else { return -1; };
+    let Some(out) = (unsafe { out.as_mut() }) else { return -1; };
+    *out = gfn.feedback_stats();
+    0
 }
 
 #[unsafe(no_mangle)]
@@ -711,4 +831,92 @@ mod tests {
         unsafe { opennow_gfn_destroy(gfn) };
     }
 
+    fn invalidation() -> Vec<u8> {
+        [vec![0x01, 0x03, 24, 0], vec![0; 24]].concat()
+    }
+
+    fn stats_of(gfn: *mut OpennowGfn) -> OpennowGfnFeedbackStats {
+        let mut stats = OpennowGfnFeedbackStats::default();
+        assert_eq!(unsafe { opennow_gfn_player_feedback_stats(gfn, &mut stats) }, 0);
+        stats
+    }
+
+    /// POPSW-50: the protocol POP reads the struct with the header's layout, 20 packed u64 fields with the first player
+    /// field at index 7 and the last at index 19, and checks the same numbers when it compiles.
+    #[test]
+    fn popsw_50_the_stats_struct_is_twenty_packed_u64_fields() {
+        assert_eq!(std::mem::size_of::<OpennowGfnFeedbackStats>(), 20 * 8);
+        assert_eq!(std::mem::offset_of!(OpennowGfnFeedbackStats, player_valid), 7 * 8);
+        assert_eq!(std::mem::offset_of!(OpennowGfnFeedbackStats, queue_reliable), 19 * 8);
+    }
+
+    /// POPSW-50: a NULL handle or a NULL output is refused, and a fresh handle reports all zero.
+    #[test]
+    fn popsw_50_stats_refuse_null_and_start_at_zero() {
+        let mut stats = OpennowGfnFeedbackStats::default();
+        assert_eq!(unsafe { opennow_gfn_player_feedback_stats(ptr::null_mut(), &mut stats) }, -1);
+        let seen = Seen::default();
+        let gfn = unsafe { opennow_gfn_create(&callbacks(&seen)) };
+        assert_eq!(unsafe { opennow_gfn_player_feedback_stats(gfn, ptr::null_mut()) }, -1);
+        assert_eq!(stats_of(gfn), OpennowGfnFeedbackStats::default());
+        unsafe { opennow_gfn_destroy(gfn) };
+    }
+
+    /// POPSW-50: a send before any session, with bad arguments, or while the engine lock is held is counted under
+    /// its own reason, on both send functions, and the player fields stay invalid while the engine is out of reach.
+    #[test]
+    fn popsw_50_sends_that_never_reach_the_queue_are_counted_by_reason() {
+        let seen = Seen::default();
+        let gfn = unsafe { opennow_gfn_create(&callbacks(&seen)) };
+        let bytes = invalidation();
+        unsafe {
+            assert_eq!(opennow_gfn_send_control(gfn, bytes.as_ptr(), bytes.len()), -1);
+            assert_eq!(opennow_gfn_send_control_deadline(gfn, bytes.as_ptr(), bytes.len(), 1000), -1);
+            assert_eq!(opennow_gfn_send_control(gfn, ptr::null(), 24), -1);
+            assert_eq!(opennow_gfn_send_control(gfn, bytes.as_ptr(), 3), -1);
+            assert_eq!(opennow_gfn_send_control(gfn, bytes.as_ptr(), 769), -1);
+        }
+        let held = unsafe { &*gfn }.engine.lock().unwrap();
+        unsafe { assert_eq!(opennow_gfn_send_control(gfn, bytes.as_ptr(), bytes.len()), -1) };
+        let busy = stats_of(gfn);
+        drop(held);
+        assert_eq!(busy.player_valid, 0);
+        let stats = stats_of(gfn);
+        assert_eq!(stats.player_valid, 0);
+        assert_eq!(
+            (stats.send_calls, stats.send_ok, stats.send_bad_args, stats.send_busy, stats.send_no_engine, stats.send_no_session, stats.send_refused),
+            (6, 0, 3, 1, 0, 2, 0)
+        );
+        unsafe { opennow_gfn_destroy(gfn) };
+    }
+
+    /// POPSW-50: session 30 (2026-12-09, vultr-bom-1) had Mumbai's sends to GFN fail at about 93 a second for a long
+    /// stretch with no reason logged. With the reliable channel stuck the queue fills to 64 and every later send is
+    /// refused. Through the C interface the stats must show 64 accepted, the refusals counted as full, the queue depth
+    /// at 64, and sends ok fewer than sends attempted, which is what the POP will put in `relay_counters`.
+    #[test]
+    fn popsw_50_stuck_channel_through_the_c_interface_shows_full_queue_and_refusals() {
+        let seen = Seen::default();
+        let gfn = unsafe { opennow_gfn_create(&callbacks(&seen)) };
+        unsafe { &*gfn }.engine.lock().unwrap().as_mut().unwrap().attach_idle_player_feedback();
+        let bytes = invalidation();
+        unsafe {
+            assert_eq!(opennow_gfn_send_control(gfn, bytes.as_ptr(), bytes.len()), -1);
+            assert_eq!(opennow_gfn_set_player_feedback(gfn, 1), 0);
+            for _ in 0..64 {
+                assert_eq!(opennow_gfn_send_control(gfn, bytes.as_ptr(), bytes.len()), 0);
+            }
+            for _ in 0..30 {
+                assert_eq!(opennow_gfn_send_control(gfn, bytes.as_ptr(), bytes.len()), -1);
+            }
+        }
+        let stats = stats_of(gfn);
+        assert_eq!(stats.player_valid, 1);
+        assert_eq!((stats.player_active, stats.queue_depth, stats.queue_reliable), (1, 64, 64));
+        assert_eq!((stats.send_calls, stats.send_ok, stats.send_refused), (95, 64, 31));
+        assert_eq!((stats.accepted, stats.rejected_full, stats.rejected_inactive, stats.rejected_invalid), (64, 30, 1, 0));
+        assert_eq!((stats.sent_reliable, stats.sent_partial, stats.send_failed, stats.expired), (0, 0, 0, 0));
+        assert!(stats.send_ok < stats.send_calls);
+        unsafe { opennow_gfn_destroy(gfn) };
+    }
 }

@@ -30,6 +30,10 @@ use stream_config::{MediaColorQuality, MediaStreamConfig, MediaVideoCodec};
 pub use input::{CapturedInput, CapturedInputQueue, CapturedInputSample};
 pub use opennow_streamer_transport::{EncodedMediaFrame, MediaConsumer, RawPacketTap};
 pub use opennow_streamer_transport::nvst::RawAudioTap;
+pub use opennow_streamer_transport::nvst_player::PlayerFeedbackCounts;
+
+/// The refusal text a send gets while no NVST session exists, so a caller can tell it from a full or inactive queue.
+pub const NO_ACTIVE_NVST_SESSION: &str = "no active NVST session";
 
 #[derive(Clone)]
 pub struct EventSender {
@@ -271,13 +275,13 @@ impl Engine {
     }
 
     pub fn set_player_feedback(&self, enabled: bool) -> Result<(), String> {
-        let feedback = self.nvst_feedback.as_ref().ok_or("no active NVST session")?;
+        let feedback = self.nvst_feedback.as_ref().ok_or(NO_ACTIVE_NVST_SESSION)?;
         feedback.player.set_active(enabled);
         Ok(())
     }
 
     pub fn send_native_control(&self, bytes: &[u8]) -> Result<(), String> {
-        let feedback = self.nvst_feedback.as_ref().ok_or("no active NVST session")?;
+        let feedback = self.nvst_feedback.as_ref().ok_or(NO_ACTIVE_NVST_SESSION)?;
         feedback.player.enqueue(bytes, Instant::now()).map_err(str::to_owned)
     }
 
@@ -294,8 +298,21 @@ impl Engine {
         self.nvst_feedback.as_ref()?.video_rtt_us(Instant::now())
     }
 
+    /// Gives the engine an empty player feedback state with no network behind it, so a test can drive the queue
+    /// the way a session would. Production code never calls this.
+    #[doc(hidden)]
+    pub fn attach_idle_player_feedback(&mut self) {
+        self.nvst_feedback = Some(SharedNvstFeedback::default());
+    }
+
+    /// The player feedback queue's counters for the session in progress, or None before a session has one.
+    /// @rule POPSW-50
+    pub fn player_feedback_counts(&self) -> Option<PlayerFeedbackCounts> {
+        self.nvst_feedback.as_ref().map(|f| f.player.counts())
+    }
+
     pub fn send_native_control_deadline(&self, bytes: &[u8], lifetime_us: u32) -> Result<(), String> {
-        let feedback = self.nvst_feedback.as_ref().ok_or("no active NVST session")?;
+        let feedback = self.nvst_feedback.as_ref().ok_or(NO_ACTIVE_NVST_SESSION)?;
         feedback.player.enqueue_deadline(bytes, Instant::now(),
             std::time::Duration::from_micros(u64::from(lifetime_us))).map_err(str::to_owned)
     }
@@ -2053,6 +2070,30 @@ mod tests {
         assert_eq!(events[0]["type"], "ok");
         engine.stop_media_resources();
         assert!(engine.nvst_feedback.is_none());
+    }
+
+    /// POPSW-50: session 30 (2026-12-09, vultr-bom-1) had Mumbai's sends to GFN fail for a long stretch with no reason
+    /// in any log. A stuck reliable channel leaves the commands in the queue, so the queue fills to 64 and every send
+    /// after that is refused as full. The engine's counters must show the depth and the refusals.
+    #[test]
+    fn popsw_50_engine_counts_a_stuck_channel_as_a_full_queue() {
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        let mut engine = test_engine(sender);
+        assert!(engine.player_feedback_counts().is_none());
+        assert_eq!(engine.send_native_control(&[0; 4]).unwrap_err(), NO_ACTIVE_NVST_SESSION);
+        engine.attach_idle_player_feedback();
+        let invalidate = [vec![0x01, 0x03, 24, 0], vec![0; 24]].concat();
+        assert_eq!(engine.send_native_control(&invalidate).unwrap_err(), "player feedback is not active");
+        engine.set_player_feedback(true).unwrap();
+        for _ in 0..64 {
+            engine.send_native_control(&invalidate).unwrap();
+        }
+        for _ in 0..5 {
+            assert_eq!(engine.send_native_control(&invalidate).unwrap_err(), "player feedback queue full");
+        }
+        let counts = engine.player_feedback_counts().unwrap();
+        assert_eq!((counts.queue_depth, counts.queue_reliable, counts.active), (64, 64, 1));
+        assert_eq!((counts.accepted, counts.rejected_full, counts.rejected_inactive), (64, 5, 1));
     }
 
     fn unused_udp_port() -> u16 {
