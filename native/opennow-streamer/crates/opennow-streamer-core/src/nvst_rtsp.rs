@@ -16,12 +16,16 @@ use serde_json::{Value, json};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::http::{HeaderValue, Uri};
 use tungstenite::stream::MaybeTlsStream;
-use tungstenite::{Message, WebSocket, connect};
+use tungstenite::{Message, WebSocket};
 
 #[path = "nvst_rtsp_color.rs"]
 mod color;
 #[path = "nvst_rtsp_transport_diagnostics.rs"]
 mod transport_diagnostics;
+#[path = "nvst_rtsp_server_features.rs"]
+mod server_features;
+#[path = "nvst_rtsp_connect.rs"]
+mod bounded_connect;
 use color::announce_color_lines;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -95,6 +99,59 @@ enum QosVersionOffer {
     Version(u8),
 }
 
+#[derive(Clone, Copy)]
+struct BundleEndpoint<'a> {
+    ip: &'a str,
+    port: u32,
+    source: &'static str,
+}
+
+/// The ICE/DTLS bundle peer, chosen the way GFN's `getBundlePortNumber` does: CloudMatch's
+/// BUNDLE entry (usage 17) wins over the VIDEO one (usage 2). Before, the peer was
+/// `mediaConnectionInfo`, the first usage-2-or-17 entry in array order, so an alliance seat that
+/// lists `{usage 2, port 17181}` before `{usage 17, port 17182}` got ICE and DTLS sent to its
+/// video NAT mapping and DTLS never completed. Ported from upstream 7ce3cd54.
+fn bundle_endpoint(context: &SessionContext) -> Option<BundleEndpoint<'_>> {
+    context
+        .session
+        .connection_info
+        .iter()
+        .flatten()
+        .find_map(|connection| {
+            let ip = connection.ip.as_deref()?;
+            (connection.usage == 17
+                && (1..=65535).contains(&connection.port)
+                && ip.parse::<IpAddr>().is_ok())
+            .then_some(BundleEndpoint {
+                ip,
+                port: connection.port,
+                source: "cloudmatch-bundle",
+            })
+        })
+        .or_else(|| {
+            context
+                .session
+                .media_connection_info
+                .as_ref()
+                .map(|media| BundleEndpoint {
+                    ip: &media.ip,
+                    port: media.port,
+                    source: "cloudmatch-media",
+                })
+        })
+}
+
+fn connection_usage_summary(context: &SessionContext) -> String {
+    context
+        .session
+        .connection_info
+        .iter()
+        .flatten()
+        .map(|connection| format!("{}:{}", connection.usage, connection.port))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct VideoQosOffers {
     feedback: QosVersionOffer,
@@ -129,15 +186,20 @@ impl VideoQosOffers {
         Ok(())
     }
 
-    fn pacing_feedback_mode(&self, sdp: &str) -> Result<u8, NvstRtspError> {
+    /// The frame-pacing feedback mode to speak, and whether the server offered one we do not
+    /// support. Before, an unsupported offer such as `feedbackMode:2` ended the session with
+    /// `nvst-qos-pacing-unsupported`. Now the client mode is used and announced instead, so the
+    /// server knows which one we speak (upstream 76d00901).
+    fn pacing_feedback_mode(&self, sdp: &str) -> (u8, bool) {
+        let client_mode = u8::from(!self.uses_v5_timings());
         match sdp_attribute(sdp, "video[0].framePacing.feedbackMode").as_deref() {
-            Some("0") => Ok(0),
-            Some("1") => Ok(1),
-            None => Ok(u8::from(!self.uses_v5_timings())),
-            _ => Err(NvstRtspError::new(
-                "nvst-qos-pacing-unsupported",
-                "Server advertised an unsupported frame pacing feedback mode",
-            )),
+            Some("0") => (0, false),
+            Some("1") => (1, false),
+            None => (client_mode, false),
+            Some(offer) => {
+                opennow_streamer_protocol::rlog!(Warn, "rtsp_server_offer_ignored", "name=video[0].framePacing.feedbackMode value={offer} next=announce_client_mode:{client_mode}");
+                (client_mode, true)
+            }
         }
     }
 
@@ -443,7 +505,7 @@ impl RtspClient {
         request
             .headers_mut()
             .insert("content-length", HeaderValue::from_static("0"));
-        let (mut socket, _) = connect_with_retry(|| connect(request.clone()))?;
+        let mut socket = connect_with_retry(|| bounded_connect::connect(request.clone()))?;
         set_io_timeout(&mut socket, REQUEST_TIMEOUT);
         Ok((
             Self {
@@ -546,7 +608,7 @@ impl RtspClient {
                 }
                 Ok(Message::Close(_)) => {
                     return Err(NvstRtspError::new(
-                        "nvst-rtsp-failed",
+                        "nvst-network-failed",
                         "RTSPS control channel closed",
                     ));
                 }
@@ -554,7 +616,7 @@ impl RtspClient {
                 Err(tungstenite::Error::Io(error))
                     if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
                 Err(error) => {
-                    return Err(NvstRtspError::new("nvst-rtsp-failed", error.to_string()));
+                    return Err(NvstRtspError::new(rtsp_io_error_code(&error), error.to_string()));
                 }
             }
         }
@@ -582,8 +644,31 @@ impl RtspClient {
         request.push_str(body);
         self.socket
             .send(Message::Text(request.into()))
-            .map_err(|error| NvstRtspError::new("nvst-rtsp-failed", error.to_string()))?;
+            .map_err(|error| NvstRtspError::new(rtsp_io_error_code(&error), error.to_string()))?;
         Ok(self.cseq)
+    }
+}
+
+/// A lost connection is `nvst-network-failed`; anything else the WebSocket layer reports is a
+/// protocol fault, `nvst-rtsp-failed`. Before, both were `nvst-rtsp-failed`, so the POP could not
+/// tell a dropped link from a seat that answered badly (upstream 0a3c07a5).
+fn rtsp_io_error_code(error: &tungstenite::Error) -> &'static str {
+    match error {
+        tungstenite::Error::Io(_)
+        | tungstenite::Error::ConnectionClosed
+        | tungstenite::Error::AlreadyClosed => "nvst-network-failed",
+        _ => "nvst-rtsp-failed",
+    }
+}
+
+/// The error code for a non-200 RTSP status: 503 says the seat's service is busy for now,
+/// 401 and 403 say the session token was refused (no other endpoint will accept it either),
+/// anything else is `nvst-rtsp-failed` (upstream 0a3c07a5).
+fn rtsp_status_code(status: u16) -> &'static str {
+    match status {
+        503 => "nvst-service-unavailable",
+        401 | 403 => "nvst-signaling-forbidden",
+        _ => "nvst-rtsp-failed",
     }
 }
 
@@ -622,18 +707,26 @@ fn rtsp_connect_error(error: &tungstenite::Error) -> NvstRtspError {
     if let tungstenite::Error::Http(response) = error {
         let status = response.status().as_u16();
         return NvstRtspError::new(
-            if status == 403 {
-                "nvst-signaling-forbidden"
-            } else if status == 503 {
-                "nvst-service-unavailable"
-            } else {
-                "nvst-connect-failed"
+            match status {
+                401 | 403 => "nvst-signaling-forbidden",
+                503 => "nvst-service-unavailable",
+                400..=499 => "nvst-signaling-rejected",
+                _ => "nvst-connect-failed",
             },
             if status == 503 {
                 "The GeForce NOW RTSPS service is temporarily unavailable (HTTP 503). The media connection was not established; this is not a video decoder error.".to_owned()
             } else {
                 format!("Could not open RTSPS control channel: HTTP {status}")
             },
+        );
+    }
+    if matches!(error, tungstenite::Error::Io(io) if io.kind() == std::io::ErrorKind::TimedOut) {
+        return NvstRtspError::new(
+            "nvst-connect-timeout",
+            format!(
+                "RTSPS control channel did not open within {} s: {error}",
+                bounded_connect::CONNECT_TIMEOUT.as_secs()
+            ),
         );
     }
     NvstRtspError::new(
@@ -1014,7 +1107,13 @@ fn prepare_on_endpoint(
     })?;
     let video_qos_offers = video_qos_offers(&describe.body);
     video_qos_offers.validate()?;
-    let pacing_feedback_mode = video_qos_offers.pacing_feedback_mode(&describe.body)?;
+    let (pacing_feedback_mode, pacing_offer_unsupported) =
+        video_qos_offers.pacing_feedback_mode(&describe.body);
+    let keep_client_lines: &[&str] = if pacing_offer_unsupported {
+        &["video[0].framePacing.feedbackMode"]
+    } else {
+        &[]
+    };
     let max_control_report_bytes = qos_messages_size(&describe.body)?;
     let described_ping_version = sdp_attribute(&describe.body, "general.pingVersion")
         .and_then(|value| value.parse::<u8>().ok())
@@ -1046,15 +1145,24 @@ fn prepare_on_endpoint(
     // CloudMatch bundle peer doubles as the video peer when rigs omit
     // Transport (validated here; the substitution itself is logged where it
     // happens inside setup_video).
-    let bundle_video_peer = context
-        .session
-        .media_connection_info
-        .as_ref()
-        .and_then(|media| {
-            let port = u16::try_from(media.port).ok().filter(|port| *port != 0)?;
-            media.ip.parse::<IpAddr>().ok()?;
-            Some((media.ip.clone(), port, port))
-        });
+    let bundle_endpoint = bundle_endpoint(context);
+    opennow_streamer_protocol::log::log_line(
+        "INFO",
+        "rtsps",
+        &format!(
+            "bundle-route source={} port={} unified_socket={} server_bundle_port={} connection_usages=[{}]",
+            bundle_endpoint.map_or("setup", |endpoint| endpoint.source),
+            bundle_endpoint.map_or(0, |endpoint| endpoint.port),
+            sdp_attribute(&describe.body, "general.enableUnifiedSocket").unwrap_or_default(),
+            sdp_attribute(&describe.body, "general.serverBundlePort").unwrap_or_default(),
+            connection_usage_summary(context),
+        ),
+    );
+    let bundle_video_peer = bundle_endpoint.and_then(|endpoint| {
+        let port = u16::try_from(endpoint.port).ok().filter(|port| *port != 0)?;
+        endpoint.ip.parse::<IpAddr>().ok()?;
+        Some((endpoint.ip.to_owned(), port, port))
+    });
     let VideoSetup {
         response: setup,
         peer: (video_peer_ip, video_peer_port, video_peer_port_end),
@@ -1065,11 +1173,8 @@ fn prepare_on_endpoint(
         mjolnir_port,
         bundle_video_peer,
     )?;
-    let (bundle_peer_ip, bundle_peer_port) = context
-        .session
-        .media_connection_info
-        .as_ref()
-        .map(|media| (media.ip.as_str(), media.port))
+    let (bundle_peer_ip, bundle_peer_port) = bundle_endpoint
+        .map(|endpoint| (endpoint.ip, endpoint.port))
         .unwrap_or((&video_peer_ip, u32::from(video_peer_port)));
     let bundle_peer_port = u16::try_from(bundle_peer_port)
         .ok()
@@ -1189,9 +1294,9 @@ fn prepare_on_endpoint(
     if let Some(username) = bundle_username {
         handoff["bundleNattRemoteUsername"] = json!(username);
     }
-    if let Some(media) = context.session.media_connection_info.as_ref() {
-        handoff["bundlePeerIp"] = json!(media.ip);
-        handoff["bundlePeerPort"] = json!(media.port);
+    if let Some(endpoint) = bundle_endpoint {
+        handoff["bundlePeerIp"] = json!(endpoint.ip);
+        handoff["bundlePeerPort"] = json!(endpoint.port);
     }
 
     // Only log transport shape, never SDP, runtime keys, or ICE credentials.
@@ -1200,23 +1305,15 @@ fn prepare_on_endpoint(
         "nvst-handoff",
         &format!(
             "video_local_port={mjolnir_port} bundle_local_port={client_port} video_peer_port={video_peer_port} video_peer_port_end={video_peer_port_end} bundle_peer_port={} same_peer_host={} ping_version={ping_version} ping_bytes={} legacy_ping_payload={} srtp_profile={srtp_profile} rtcp_on_sctp={rtcp_on_sctp} sockets_retained=true reachability=unverified video_startup_timeout_ms={VIDEO_STARTUP_TIMEOUT_MS} video_idle_timeout_ms={VIDEO_TIMEOUT_MS}",
-            context
-                .session
-                .media_connection_info
-                .as_ref()
-                .map_or(u32::from(video_peer_port), |media| media.port),
-            context
-                .session
-                .media_connection_info
-                .as_ref()
-                .is_none_or(|media| media.ip == video_peer_ip),
+            bundle_endpoint.map_or(u32::from(video_peer_port), |endpoint| endpoint.port),
+            bundle_endpoint.is_none_or(|endpoint| endpoint.ip == video_peer_ip),
             ping_payload.len(),
             ping_payload == "PING"
         ),
     );
 
     opennow_streamer_protocol::rlog!(Info, "rtsp_stream_control", "{}", describe_stream_control(&describe.body));
-    let announce_body = omit_server_announce_attributes(
+    let announce_body = server_features::forward_server_features(&omit_server_announce_attributes(
         &build_announce(
             context,
             AnnounceParams {
@@ -1238,7 +1335,8 @@ fn prepare_on_endpoint(
             },
         ),
         &describe.body,
-    );
+        keep_client_lines,
+    ), &describe.body);
     Ok(PreparedNvstRtspSession {
         control_ping: NvstControlPing::default(),
         client: Some(client),
@@ -1323,7 +1421,9 @@ fn describe_stream_control(describe: &str) -> String {
     line
 }
 
-fn omit_server_announce_attributes(announce: &str, describe: &str) -> String {
+/// Drops ANNOUNCE lines the server already set in DESCRIBE, except the names in `keep`: those
+/// the server offered a value for that we do not support, so ours must still be announced.
+fn omit_server_announce_attributes(announce: &str, describe: &str, keep: &[&str]) -> String {
     const SERVER_NEGOTIATED: &[&str] = &[
         "video[0].updateSplitEncodeStateDynamically",
         "video[0].enableRtpNack",
@@ -1397,6 +1497,7 @@ fn omit_server_announce_attributes(announce: &str, describe: &str) -> String {
             continue;
         };
         if SERVER_NEGOTIATED.contains(&name)
+            && !keep.contains(&name)
             && server_values.contains_key(&name.to_ascii_lowercase())
         {
             continue;
@@ -1668,7 +1769,7 @@ fn ensure_rtsp_ok(step: &str, response: &RtspResponse) -> Result<(), NvstRtspErr
         Ok(())
     } else {
         let failure = NvstRtspError::new(
-            "nvst-rtsp-failed",
+            rtsp_status_code(response.status),
             format!(
                 "{step} failed: {} {}",
                 response.status, response.status_text
@@ -2386,6 +2487,66 @@ mod tests {
     }
 
     #[test]
+    fn rtsp_failures_are_named_by_what_went_wrong() {
+        let response = |status: u16| RtspResponse {
+            status,
+            status_text: "Fixture".to_owned(),
+            headers: Default::default(),
+            body: String::new(),
+        };
+        for (status, code) in [
+            (503, "nvst-service-unavailable"),
+            (401, "nvst-signaling-forbidden"),
+            (403, "nvst-signaling-forbidden"),
+            (454, "nvst-rtsp-failed"),
+            (500, "nvst-rtsp-failed"),
+        ] {
+            assert_eq!(ensure_rtsp_ok("DESCRIBE", &response(status)).unwrap_err().code, code, "{status}");
+        }
+        assert!(ensure_rtsp_ok("DESCRIBE", &response(200)).is_ok());
+        for (status, code) in [(401, "nvst-signaling-forbidden"), (404, "nvst-signaling-rejected"), (502, "nvst-connect-failed")] {
+            let upgrade = tungstenite::http::Response::builder().status(status).body(None).unwrap();
+            assert_eq!(rtsp_connect_error(&tungstenite::Error::Http(Box::new(upgrade))).code, code, "{status}");
+        }
+        assert_eq!(rtsp_io_error_code(&tungstenite::Error::ConnectionClosed), "nvst-network-failed");
+        assert_eq!(
+            rtsp_io_error_code(&tungstenite::Error::Io(std::io::ErrorKind::ConnectionReset.into())),
+            "nvst-network-failed"
+        );
+        assert_eq!(rtsp_io_error_code(&tungstenite::Error::Utf8(String::new())), "nvst-rtsp-failed");
+    }
+
+    #[test]
+    fn bundle_peer_prefers_the_cloudmatch_bundle_mapping_over_video() {
+        let mut context = context();
+        context.session.media_connection_info = Some(
+            serde_json::from_value(json!({"ip":"203.0.113.2","port":17181,"usage":2})).unwrap(),
+        );
+        context.session.connection_info = Some(
+            serde_json::from_value(json!([
+                {"ip":"203.0.113.2","port":17181,"usage":2},
+                {"ip":"seat.partner.example","port":17999,"usage":17},
+                {"ip":"203.0.113.2","port":0,"usage":17},
+                {"ip":"203.0.113.2","port":17182,"usage":17},
+                {"ip":"203.0.113.2","port":322,"usage":16}
+            ]))
+            .unwrap(),
+        );
+        let endpoint = bundle_endpoint(&context).expect("bundle endpoint");
+        assert_eq!((endpoint.ip, endpoint.port), ("203.0.113.2", 17182));
+        assert_eq!(endpoint.source, "cloudmatch-bundle");
+        assert_eq!(connection_usage_summary(&context), "2:17181,17:17999,17:0,17:17182,16:322");
+
+        context.session.connection_info = None;
+        let endpoint = bundle_endpoint(&context).expect("media endpoint");
+        assert_eq!((endpoint.ip, endpoint.port), ("203.0.113.2", 17181));
+        assert_eq!(endpoint.source, "cloudmatch-media");
+
+        context.session.media_connection_info = None;
+        assert!(bundle_endpoint(&context).is_none());
+    }
+
+    #[test]
     fn forbidden_upgrade_stops_signaling_fallback() {
         let response = tungstenite::http::Response::builder()
             .status(403)
@@ -3039,7 +3200,7 @@ mod tests {
                 sdp_attribute(&describe, "video[0].framePacing.feedbackMode"),
                 Some("0".to_owned())
             );
-            let announce = omit_server_announce_attributes(&sdp, &describe);
+            let announce = omit_server_announce_attributes(&sdp, &describe, &[]);
             for field in [
                 "video[0].framePacing.mode",
                 "video[0].framePacing.feedbackMode",
@@ -3091,7 +3252,7 @@ mod tests {
         }
         for invalid_cap in ["0", "not-a-number"] {
             let describe = format!("a=x-nv-vqos[0].bw.maximumBitrateKbps:{invalid_cap}\r\n");
-            let announce = omit_server_announce_attributes(&sdp, &describe);
+            let announce = omit_server_announce_attributes(&sdp, &describe, &[]);
             assert_eq!(
                 sdp_attribute(&announce, "vqos[0].bw.maximumBitrateKbps"),
                 Some("150000".to_owned()),
@@ -3144,7 +3305,7 @@ mod tests {
     fn our_resolution_and_frame_rate_pins_survive_server_offers() {
         let announce = "v=0\r\na=x-nv-vqos[0].drc.enable:0\r\na=x-nv-vqos[0].dfc.adjustResAndFps:0\r\na=x-nv-vqos[0].dfc.enable:0\r\na=x-nv-vqos[0].adjustStreamingFpsDuringOutOfFocus:0\r\n";
         let describe = "v=0\r\na=x-nv-vqos[0].drc.enable:1\r\na=x-nv-vqos[0].dfc.adjustResAndFps:1\r\na=x-nv-vqos[0].dfc.enable:1\r\na=x-nv-vqos[0].dfc.minTargetFps:30\r\n";
-        let filtered = omit_server_announce_attributes(announce, describe);
+        let filtered = omit_server_announce_attributes(announce, describe, &[]);
         for (field, value) in [
             ("vqos[0].drc.enable", "0"),
             ("vqos[0].dfc.adjustResAndFps", "0"),
@@ -3211,31 +3372,26 @@ mod tests {
             offers
                 .pacing_feedback_mode(
                     "m=video 5004 RTP/SAVPF 96\r\na=x-nv-video[0].framePacing.mode:2\r\na=x-nv-video[0].framePacing.feedbackMode:0\r\n",
-                )
-                .unwrap(),
-            0
+                ),
+            (0, false)
         );
         assert_eq!(
             offers
                 .pacing_feedback_mode(
                     "m=video 5004 RTP/SAVPF 96\r\na=x-nv-video[0].framePacing.mode:1\r\na=x-nv-video[0].framePacing.feedbackMode:1\r\n",
-                )
-                .unwrap(),
-            1
+                ),
+            (1, false)
         );
-        assert_eq!(offers.pacing_feedback_mode("v=0\r\n").unwrap(), 0);
+        assert_eq!(offers.pacing_feedback_mode("v=0\r\n"), (0, false));
+        assert_eq!(VideoQosOffers::default().pacing_feedback_mode("v=0\r\n"), (1, false));
+        let unsupported = "a=x-nv-video[0].framePacing.feedbackMode:2\r\n";
+        assert_eq!(offers.pacing_feedback_mode(unsupported), (0, true), "the session goes on with the client mode");
+        let announce = "a=x-nv-video[0].framePacing.feedbackMode:0\r\na=x-nv-video[0].framePacing.mode:2\r\n";
+        let describe = "v=0\r\na=x-nv-video[0].framePacing.feedbackMode:2\r\na=x-nv-video[0].framePacing.mode:2\r\n";
         assert_eq!(
-            VideoQosOffers::default()
-                .pacing_feedback_mode("v=0\r\n")
-                .unwrap(),
-            1
-        );
-        assert_eq!(
-            offers
-                .pacing_feedback_mode("a=x-nv-video[0].framePacing.feedbackMode:2\r\n")
-                .unwrap_err()
-                .code,
-            "nvst-qos-pacing-unsupported"
+            omit_server_announce_attributes(announce, describe, &["video[0].framePacing.feedbackMode"]),
+            "a=x-nv-video[0].framePacing.feedbackMode:0\r\n",
+            "our mode is still announced; the supported server value is still left to the server"
         );
     }
 

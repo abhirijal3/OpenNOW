@@ -13,4 +13,4 @@ requires the exact ID, calls `session.claim`, and polls until ready with `resume
 `streamer.prepare`. A discovery or claim failure never allocates a substitute seat. Normal termination still
 releases the seat, so a stale launcher must not run its cleanup while an official client owns that game.
 
-Customer flows never use claim: every customer starts on a fresh seat (`session-management-future.md`).
+Customers start on a fresh seat; claim is used for them only to rescue a session whose POP died (`session-management-future.md`).

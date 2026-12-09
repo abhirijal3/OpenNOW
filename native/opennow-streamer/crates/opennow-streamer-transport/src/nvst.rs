@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
+use crate::nvst_keepalive_send::KeepaliveSendOutcome;
 use std::time::{Duration, Instant};
 
 use aes::cipher::{BlockEncrypt, KeyIvInit, StreamCipher};
@@ -49,11 +50,13 @@ use super::nvst_control::{
 use super::nvst_cursor::{CursorCommand, NvstCursorCapture, valid_cursor_channel_message};
 use super::nvst_haptics::NvstHaptics;
 use super::nvst_input::{
-    NvstEncodedInput, NvstInputChannelState, NvstInputChannels, NvstInputCodec, SonyDeviceControl,
-    for_each_sony_output, native_input_type_is_motion, native_input_type_name, native_input_types,
+    NvstEncodedInput, NvstInputChannelState, NvstInputChannels, NvstInputCodec, NvstInputWrite,
+    SonyDeviceControl, for_each_sony_output, native_input_type_is_motion, native_input_type_name,
+    native_input_types,
     next_control_keepalive, server_cursor_messages, sony_device_change_command,
     sony_report_command,
 };
+use super::nvst_input_delivery::{NvstInputDelivery, NvstInputDeliveryError};
 use super::{
     EncodedMediaFrame, MediaConsumer, RawPacketTap, TransportError, deliver_media_frame,
     install_crypto,
@@ -88,7 +91,9 @@ const DEFAULT_NACK_RTT: Duration = Duration::from_millis(30);
 const NACK_TRACKING_TIMEOUT: Duration = Duration::from_millis(52);
 const MAX_NACK_ATTEMPTS: u8 = 3;
 const KEYFRAME_REQUEST_COOLDOWN: Duration = Duration::from_millis(250);
-const MAX_PENDING_NACK_RANGES: usize = 16;
+/// Lost packets tracked for NACK at once. Past this the library asks for a keyframe instead of
+/// forgetting older losses (upstream 145ca97d).
+const MAX_PENDING_NACK_PACKETS: usize = 2048;
 const MAX_PENDING_FRAME_ACKS: usize = 512;
 pub const MAX_CONTROL_REPORT_BYTES: usize = 1_071;
 pub const MIN_CONTROL_REPORT_BYTES: usize = 4 + FRAME_ACK_PAYLOAD_LEN;
@@ -535,13 +540,27 @@ impl ControlReportBatch {
     }
 }
 
+/// One lost packet waiting for a retransmission. Each packet keeps its own deadline and attempt
+/// count. Before, losses were kept as merged ranges, so a new loss next to one already NACKed
+/// reset the older packets' attempts and 52 ms deadline, a 17th range silently evicted the
+/// oldest, and a failed send only matched an exact range (upstream 145ca97d).
 #[derive(Debug, Clone, Copy)]
-struct PendingNackRange {
-    first: u64,
-    last: u64,
+struct PendingNack {
     requested_at: Instant,
     last_sent_at: Option<Instant>,
     attempts: u8,
+}
+
+/// When the video idle clocks start. On the bundle path video is only asked for at PLAY, so
+/// the startup timeout and the frame watchdog wait for PLAY instead of running from socket
+/// open. Example: PLAY lands 19 s after the sockets open; before, the 8 s startup timeout had
+/// already fired; now it runs 8 s from PLAY (upstream 145ca97d).
+#[derive(Debug, Default, Clone, Copy)]
+enum VideoStartup {
+    #[default]
+    Immediate,
+    WaitingForPlay,
+    PlayComplete(Instant),
 }
 
 const RECENT_NETWORK_MAX_SAMPLE_GAP: Duration = Duration::from_secs(3);
@@ -623,12 +642,14 @@ pub struct NvstFeedbackState {
     bundle_ping: Mutex<Option<(Instant, Duration)>>,
     /// Remains set through send attempts until assembly receives a fresh keyframe.
     keyframe_needed: AtomicBool,
-    pending_nacks: Mutex<VecDeque<PendingNackRange>>,
+    pending_nacks: Mutex<BTreeMap<u64, PendingNack>>,
+    nack_overflows: AtomicU64,
     last_sender_frame: AtomicU32,
     completed_frame_bytes: AtomicU64,
     pending_frame_acks: Mutex<VecDeque<CompletedFrameFeedback>>,
     frame_packet_timings: Mutex<VecDeque<FramePacketTiming>>,
     frame_stage_timings: Mutex<FrameStageTimingsAccumulator>,
+    video_startup: Mutex<VideoStartup>,
     delivered_frames: AtomicU64,
     delivered_bytes: AtomicU64,
     delivered_keyframes: AtomicU64,
@@ -652,12 +673,14 @@ impl Default for NvstFeedbackState {
             video_ping: Mutex::new(None),
             bundle_ping: Mutex::new(None),
             keyframe_needed: AtomicBool::new(false),
-            pending_nacks: Mutex::new(VecDeque::new()),
+            pending_nacks: Mutex::new(BTreeMap::new()),
+            nack_overflows: AtomicU64::new(0),
             last_sender_frame: AtomicU32::new(0),
             completed_frame_bytes: AtomicU64::new(0),
             pending_frame_acks: Mutex::new(VecDeque::new()),
             frame_packet_timings: Mutex::new(VecDeque::new()),
             frame_stage_timings: Mutex::new(FrameStageTimingsAccumulator::default()),
+            video_startup: Mutex::new(VideoStartup::Immediate),
             delivered_frames: AtomicU64::new(0),
             delivered_bytes: AtomicU64::new(0),
             delivered_keyframes: AtomicU64::new(0),
@@ -666,6 +689,37 @@ impl Default for NvstFeedbackState {
 }
 
 impl NvstFeedbackState {
+    fn wait_for_play(&self) {
+        *self
+            .video_startup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = VideoStartup::WaitingForPlay;
+    }
+
+    fn complete_play(&self, now: Instant) {
+        let mut startup = self
+            .video_startup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*startup, VideoStartup::WaitingForPlay) {
+            *startup = VideoStartup::PlayComplete(now);
+            opennow_streamer_protocol::rlog!(Info, "video_clock_started", "at=play");
+        }
+    }
+
+    /// The instant the video idle clock runs from, or `None` while PLAY is still pending.
+    fn video_timeout_origin(&self, default: Instant) -> Option<Instant> {
+        match *self
+            .video_startup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            VideoStartup::Immediate => Some(default),
+            VideoStartup::WaitingForPlay => None,
+            VideoStartup::PlayComplete(at) => Some(at.max(default)),
+        }
+    }
+
     fn record_socket_receive(
         &self,
         socket: StreamSocket,
@@ -859,67 +913,37 @@ impl NvstFeedbackState {
             .pending_nacks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(queued) = pending.iter_mut().find(|queued| {
-            first_missing_index <= queued.last.saturating_add(1)
-                && last_missing_index.saturating_add(1) >= queued.first
-        }) {
-            let first = queued.first.min(first_missing_index);
-            let last = queued.last.max(last_missing_index);
-            if first != queued.first || last != queued.last {
-                queued.first = first;
-                queued.last = last;
-                queued.requested_at = now;
-                queued.last_sent_at = None;
-                queued.attempts = 0;
-            }
-            return;
-        }
-        if pending.len() == MAX_PENDING_NACK_RANGES {
-            pending.pop_front();
-        }
-        pending.push_back(PendingNackRange {
-            first: first_missing_index,
-            last: last_missing_index,
-            requested_at: now,
-            last_sent_at: None,
-            attempts: 0,
+        pending.retain(|_, packet| {
+            now.saturating_duration_since(packet.requested_at) < NACK_TRACKING_TIMEOUT
         });
-    }
-
-    fn resolve_nack(&self, received_index: u64) -> bool {
-        let mut pending = self
-            .pending_nacks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if pending.is_empty() {
-            return false;
-        }
-        let mut updated = VecDeque::with_capacity(pending.len().saturating_add(1));
-        let mut resolved = false;
-        while let Some(range) = pending.pop_front() {
-            if received_index < range.first || received_index > range.last {
-                updated.push_back(range);
+        for index in first_missing_index..=last_missing_index {
+            if pending.contains_key(&index) {
                 continue;
             }
-            // A naturally reordered packet can fill the gap before feedback
-            // leaves the client. Remove it either way, but count it as a NACK
-            // recovery only after at least one request was actually sent.
-            resolved |= range.last_sent_at.is_some();
-            if range.first < received_index {
-                updated.push_back(PendingNackRange {
-                    last: received_index - 1,
-                    ..range
-                });
+            if pending.len() == MAX_PENDING_NACK_PACKETS {
+                self.nack_overflows.fetch_add(1, Ordering::Relaxed);
+                self.request_keyframe();
+                break;
             }
-            if received_index < range.last {
-                updated.push_back(PendingNackRange {
-                    first: received_index + 1,
-                    ..range
-                });
-            }
+            pending.insert(
+                index,
+                PendingNack {
+                    requested_at: now,
+                    last_sent_at: None,
+                    attempts: 0,
+                },
+            );
         }
-        *pending = updated;
-        resolved
+    }
+
+    /// Forgets a packet that arrived. Counts as a NACK recovery only if a request for it was
+    /// actually sent; a naturally reordered packet can fill the gap first.
+    fn resolve_nack(&self, received_index: u64) -> bool {
+        self.pending_nacks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&received_index)
+            .is_some_and(|packet| packet.last_sent_at.is_some())
     }
 
     fn publish_completed_frame(&self, frame: &EncodedVideoAccessUnit) {
@@ -1280,39 +1304,26 @@ impl NvstFeedbackState {
             .pending_nacks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        pending.retain(|range| {
-            now.saturating_duration_since(range.requested_at) < NACK_TRACKING_TIMEOUT
+        pending.retain(|_, packet| {
+            now.saturating_duration_since(packet.requested_at) < NACK_TRACKING_TIMEOUT
         });
-        let index = pending.iter().position(|range| {
-            range.attempts < max_attempts
-                && range.last_sent_at.is_none_or(|last_sent| {
+        let eligible = |packet: &PendingNack| {
+            packet.attempts < max_attempts
+                && packet.last_sent_at.is_none_or(|last_sent| {
                     now.saturating_duration_since(last_sent) >= retry_interval
                 })
-        })?;
-        let mut range = pending.remove(index)?;
-        let send_last = range.last.min(
-            range
-                .first
-                .saturating_add((MAX_NACK_PACKET_COUNT.saturating_sub(1)) as u64),
-        );
-        if send_last < range.last {
-            pending.insert(
-                index,
-                PendingNackRange {
-                    first: send_last + 1,
-                    last: range.last,
-                    requested_at: range.requested_at,
-                    last_sent_at: None,
-                    attempts: 0,
-                },
-            );
-            range.last = send_last;
+        };
+        let first = *pending.iter().find(|(_, packet)| eligible(packet))?.0;
+        let mut last = first;
+        for (&index, packet) in pending.range_mut(first..).take(MAX_NACK_PACKET_COUNT) {
+            if index > last.saturating_add(1) || !eligible(packet) {
+                break;
+            }
+            packet.last_sent_at = Some(now);
+            packet.attempts = packet.attempts.saturating_add(1);
+            last = index;
         }
-        range.last_sent_at = Some(now);
-        range.attempts = range.attempts.saturating_add(1);
-        let result = (range.first, range.last);
-        pending.insert(index, range);
-        Some(result)
+        Some((first, last))
     }
 
     fn mark_nack_send_failed(&self, first: u64, last: u64) {
@@ -1320,12 +1331,9 @@ impl NvstFeedbackState {
             .pending_nacks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(range) = pending
-            .iter_mut()
-            .find(|range| range.first == first && range.last == last)
-        {
-            range.last_sent_at = None;
-            range.attempts = range.attempts.saturating_sub(1);
+        for (_, packet) in pending.range_mut(first..=last) {
+            packet.last_sent_at = None;
+            packet.attempts = packet.attempts.saturating_sub(1);
         }
     }
 
@@ -2210,6 +2218,8 @@ pub enum NvstDropReason {
     AwaitingStartOfFrame,
     FrameDiscontinuity,
     MissingAnnexBStartCode,
+    /// A version-1 GFN frame header whose size, extension length or TLV records do not fit.
+    MalformedFrameHeader,
     InvalidLastPacketPayloadLength {
         reported: usize,
         frame_header_size: usize,
@@ -3169,10 +3179,71 @@ struct VideoAccessUnitAssembler {
     last_packet_payload_length: Option<usize>,
     expected_access_unit_length: Option<usize>,
     invalid_av1_length_logged: bool,
+    header_fallback_logged: bool,
     first_start_payload_logged: bool,
     first_access_unit_logged: bool,
     bytes: Vec<u8>,
     max_access_unit_bytes: usize,
+}
+
+const MAX_SENDER_EXTENSION_BYTES: usize = 1024;
+
+/// Where the codec bytes start in a version-1 GFN frame header, and the access-unit length the
+/// sender reported in its 0x202 record, if any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GfnFrameHeader {
+    codec_offset: usize,
+    access_unit_length: Option<usize>,
+}
+
+/// Parses a version-1 GFN frame header: byte 0 is 0x01 or 0x81 (0x80 means an extension
+/// follows), byte 1 is the header size (at least 8), bytes 4..8 the capture time. With 0x80 a
+/// little-endian u32 extension length (at most 1024) follows the header, then TLV records
+/// (u16 tag, u16 length, value); tag 0x202 carries the access-unit length. Returns `Ok(None)`
+/// for anything else (the "GS" layouts and legacy AV1 headers, whose byte 1 is 0), which keep
+/// the old handling. Before, H.264 and H.265 searched the first 68 bytes for `00 00 01`, so a
+/// capture time such as 0x65010000 made the access unit start inside the header, and AV1 assumed
+/// a fixed 20-byte header that any extra record would shift. Ported from upstream 01a0ba58.
+fn parse_gfn_frame_header(payload: &[u8]) -> Result<Option<GfnFrameHeader>, NvstDropReason> {
+    let invalid = NvstDropReason::MalformedFrameHeader;
+    let [version, header_size, ..] = payload else {
+        return Ok(None);
+    };
+    if version & 0x7f != 1 || *header_size == 0 {
+        return Ok(None);
+    }
+    let header_size = usize::from(*header_size);
+    if header_size < 8 || payload.len() < header_size {
+        return Err(invalid);
+    }
+    let mut codec_offset = header_size;
+    let mut access_unit_length = None;
+    if version & 0x80 != 0 {
+        let length = payload.get(header_size..header_size + 4).ok_or(invalid.clone())?;
+        let length = u32::from_le_bytes(length.try_into().expect("four bytes")) as usize;
+        if length > MAX_SENDER_EXTENSION_BYTES {
+            return Err(invalid);
+        }
+        codec_offset += 4 + length;
+        let mut records = payload.get(header_size + 4..codec_offset).ok_or(invalid.clone())?;
+        while !records.is_empty() {
+            let record = records.get(..4).ok_or(invalid.clone())?;
+            let tag = u16::from_le_bytes([record[0], record[1]]);
+            let length = usize::from(u16::from_le_bytes([record[2], record[3]]));
+            let value = records.get(4..4 + length).ok_or(invalid.clone())?;
+            if tag == 0x202 {
+                let value = value.get(..4).ok_or(invalid.clone())?;
+                access_unit_length =
+                    Some(u32::from_le_bytes(value.try_into().expect("four bytes")) as usize)
+                        .filter(|length| *length != 0);
+            }
+            records = &records[4 + length..];
+        }
+    }
+    if payload.len() <= codec_offset {
+        return Err(invalid);
+    }
+    Ok(Some(GfnFrameHeader { codec_offset, access_unit_length }))
 }
 
 impl VideoAccessUnitAssembler {
@@ -3185,11 +3256,40 @@ impl VideoAccessUnitAssembler {
             last_packet_payload_length: None,
             expected_access_unit_length: None,
             invalid_av1_length_logged: false,
+            header_fallback_logged: false,
             first_start_payload_logged: false,
             first_access_unit_logged: false,
             bytes: Vec::new(),
             max_access_unit_bytes,
         }
+    }
+
+    /// The codec bytes of a start-of-frame packet and the sender's access-unit length. A parsed
+    /// H.264 or H.265 header must land on a start code; if it does not, the header layout is not
+    /// what we think, so the old start-code search is used and that is logged once.
+    fn start_payload<'a>(
+        &mut self,
+        frame_index: u32,
+        payload: &'a [u8],
+    ) -> Result<(&'a [u8], Option<usize>), NvstDropReason> {
+        if let Some(header) = parse_gfn_frame_header(payload)? {
+            let bytes = &payload[header.codec_offset..];
+            let lands_on_start_code = bytes.starts_with(&[0, 0, 1]) || bytes.starts_with(&[0, 0, 0, 1]);
+            if self.codec == NvstVideoCodec::Av1 || lands_on_start_code {
+                return Ok((bytes, header.access_unit_length));
+            }
+            if !self.header_fallback_logged {
+                self.header_fallback_logged = true;
+                opennow_streamer_protocol::rlog!(Warn, "frame_header_layout_unexpected", "codec={} frame={frame_index} header_bytes={} raw={} next=search_start_code",
+                    self.codec.label(),
+                    header.codec_offset,
+                    diagnostic_hex(payload, 64),
+                );
+            }
+        }
+        video_picture_payload(self.codec, payload)
+            .map(|bytes| (bytes, None))
+            .ok_or(NvstDropReason::MissingAnnexBStartCode)
     }
 
     fn reset(&mut self) {
@@ -3217,8 +3317,9 @@ impl VideoAccessUnitAssembler {
         if header.is_start_of_frame() {
             self.reset();
             self.keyframe_hint = payload.get(3).is_some_and(|value| *value == 2);
-            picture_payload = video_picture_payload(self.codec, payload)
-                .ok_or(NvstDropReason::MissingAnnexBStartCode)?;
+            let (start, access_unit_length) = self.start_payload(header.frame_index, payload)?;
+            picture_payload = start;
+            self.expected_access_unit_length = access_unit_length;
             frame_header_size = payload.len() - picture_payload.len();
             if !self.first_start_payload_logged {
                 self.first_start_payload_logged = true;
@@ -3230,7 +3331,7 @@ impl VideoAccessUnitAssembler {
                     diagnostic_hex(payload, 64),
                 );
             }
-            if self.codec == NvstVideoCodec::Av1 {
+            if self.codec == NvstVideoCodec::Av1 && payload.get(1) == Some(&0) {
                 match payload.first() {
                     Some(0x01) => {
                         self.last_packet_payload_length = payload
@@ -3289,9 +3390,7 @@ impl VideoAccessUnitAssembler {
         }
 
         let mut bytes = std::mem::take(&mut self.bytes);
-        if self.codec == NvstVideoCodec::Av1
-            && let Some(reported) = self.expected_access_unit_length
-        {
+        if let Some(reported) = self.expected_access_unit_length {
             if reported > 0 && reported <= bytes.len() {
                 bytes.truncate(reported);
             } else {
@@ -3475,6 +3574,17 @@ impl RtpReorderBuffer {
             self.gap_wait = None;
         }
         self.packets.insert(index, packet);
+        self.drain(now, recovery)
+    }
+
+    /// Times out a gap without waiting for the next packet. Before, a gap was judged only when
+    /// a packet arrived, so a loss at the end of a burst sat in the buffer until more traffic came
+    /// (upstream 145ca97d).
+    fn poll_deadline(&mut self, now: Instant) -> ReorderResult {
+        self.drain(now, None)
+    }
+
+    fn drain(&mut self, now: Instant, mut recovery: Option<NvstRecovery>) -> ReorderResult {
         let mut ready = Vec::new();
         let mut nack = None;
         loop {
@@ -4053,6 +4163,11 @@ impl FecReorderBuffer {
             };
         }
 
+        self.poll_deadline(now)
+    }
+
+    /// Times out an incomplete head block without waiting for the next packet (upstream 145ca97d).
+    fn poll_deadline(&mut self, now: Instant) -> ReorderResult {
         let mut result = ReorderResult {
             ready: Vec::new(),
             nack: None,
@@ -4138,7 +4253,9 @@ impl FecReorderBuffer {
             // A later block proves that the head block has stopped arriving normally. Ask for
             // only the first contiguous missing run and retain all subsequent blocks while the
             // retransmission is in flight.
-            if self.blocks.len() == 1 {
+            // A lone head block is only judged once its NACK is in flight; from then on its
+            // deadline runs even with no later block behind it.
+            if self.blocks.len() == 1 && self.gap_wait.is_none() {
                 break;
             }
             let (first_missing, last_missing) = head
@@ -4532,9 +4649,10 @@ impl NvstVideoReceiver {
         if self.state != NvstReceiverState::Running {
             return None;
         }
-        let last_packet = self
-            .last_authenticated_packet
-            .unwrap_or(self.timeout_origin);
+        let last_packet = self.config.feedback.video_timeout_origin(
+            self.last_authenticated_packet
+                .unwrap_or(self.timeout_origin),
+        )?;
         let idle_for = now.saturating_duration_since(last_packet);
         let timeout = if self.initial_timeout_pending {
             self.config.startup_timeout
@@ -4568,7 +4686,7 @@ impl NvstVideoReceiver {
         now: Instant,
         policy: NvstFrameProgressPolicy,
     ) -> Option<NvstFrameProgressEvent> {
-        if self.state != NvstReceiverState::Running {
+        if self.state != NvstReceiverState::Running || self.initial_timeout_pending {
             return None;
         }
         let assembled_at = self.config.feedback().last_assembled_frame_at();
@@ -4582,6 +4700,7 @@ impl NvstVideoReceiver {
                 (None, epoch) => epoch?,
             }
         };
+        let base = self.config.feedback.video_timeout_origin(base)?;
         let idle_for = now.saturating_duration_since(base);
         match self.frame_progress.stage {
             NvstFrameProgressStage::Tracking => {
@@ -4676,8 +4795,7 @@ impl NvstVideoReceiver {
         }
         self.bound_ssrc.get_or_insert(packet.header.ssrc);
         self.last_authenticated_packet = Some(now);
-        self.initial_timeout_pending = false;
-        self.frame_progress.authenticated(now);
+        self.leave_startup(now);
         self.authenticated_packets += 1;
         let sequence = u32::try_from(packet.index & 0xffff_ffff).unwrap_or(u32::MAX);
         let reordered =
@@ -4723,6 +4841,26 @@ impl NvstVideoReceiver {
         } else {
             self.reorder.push(packet, now)
         };
+        self.consume_reorder_result(result, now)
+    }
+
+    /// Runs the reorder deadlines from the receive loop's timer, so a gap left at the end of a
+    /// burst is NACKed or given up on (asking for a keyframe) at its 52 ms deadline even when no
+    /// later packet arrives. Example: packets 100..=140 arrive, 141 is lost and the encoder goes
+    /// quiet; before, nothing happened until packet 142 came; now the NACK for 141 goes out on the
+    /// next 5 ms tick and recovery starts 52 ms later if it never arrives (upstream 145ca97d).
+    pub fn poll_recovery(&mut self, now: Instant) -> Vec<NvstReceiveEvent> {
+        if self.state != NvstReceiverState::Running {
+            return Vec::new();
+        }
+        let reordered = self.reorder.poll_deadline(now);
+        let mut events = self.consume_reorder_result(reordered, now);
+        let fec = self.fec_reorder.poll_deadline(now);
+        events.extend(self.consume_reorder_result(fec, now));
+        events
+    }
+
+    fn consume_reorder_result(&mut self, result: ReorderResult, now: Instant) -> Vec<NvstReceiveEvent> {
         self.fec_repaired_packets += result.fec_repaired as u64;
         let mut events = Vec::new();
         if let Some((first_missing_index, last_missing_index)) = result.nack {
@@ -4885,8 +5023,7 @@ impl NvstVideoReceiver {
             .record_frame_packet(video.frame_index, now);
         self.bound_ssrc.get_or_insert(header.ssrc);
         self.last_authenticated_packet = Some(now);
-        self.initial_timeout_pending = false;
-        self.frame_progress.authenticated(now);
+        self.leave_startup(now);
         self.authenticated_packets += 1;
         let sequence = u32::try_from(index & 0xffff_ffff).unwrap_or(u32::MAX);
         let reordered =
@@ -5008,13 +5145,24 @@ impl NvstVideoReceiver {
         }
         self.bound_ssrc.get_or_insert(ssrc);
         self.last_authenticated_packet = Some(now);
-        self.initial_timeout_pending = false;
+        if !self.initial_timeout_pending || self.config.feedback.video_timeout_origin(now).is_some() {
+            self.initial_timeout_pending = false;
+        }
         // The bundle path cannot assemble video: the Mjolnir frame metadata lives
         // in the `0x4753` RTP extension, which str0m does not surface. The official
         // cloud path delivers video exclusively on the raw Mjolnir socket, so bundle
         // RTP (audio/control) is intentionally ignored here.
         let _ = rtp_timestamp;
         Vec::new()
+    }
+
+    /// Video that arrives before PLAY keeps the longer startup allowance and does not start the
+    /// frame watchdog; the first packet after PLAY (or any packet off the bundle path) does.
+    fn leave_startup(&mut self, now: Instant) {
+        if !self.initial_timeout_pending || self.config.feedback.video_timeout_origin(now).is_some() {
+            self.initial_timeout_pending = false;
+            self.frame_progress.authenticated(now);
+        }
     }
 
     fn reset_media_state(&mut self) {
@@ -5981,7 +6129,7 @@ fn log_udp_error(operation: &str, local_port: u16, error: &std::io::Error) {
 /// `WSAECONNRESET` (`ErrorKind::ConnectionReset`). A hole-punch ping toward a
 /// peer that is not listening yet is expected. Stopping the receiver on that
 /// error exits the thread and closes the HID endpoint.
-fn udp_icmp_port_unreachable(error: &std::io::Error) -> bool {
+pub(crate) fn udp_icmp_port_unreachable(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::ConnectionReset
 }
 
@@ -6248,6 +6396,9 @@ fn spawn_receiver_thread(
     event_sender: Sender<NvstReceiveEvent>,
     setup: NvstWorkerSetup,
 ) -> Result<NvstUdpReceiverSession, NvstUdpReceiverError> {
+    if setup.rtc.is_some() && setup.upstream_ready.is_some() {
+        config.feedback.wait_for_play();
+    }
     socket
         .set_read_timeout(Some(UDP_RECEIVE_POLL_INTERVAL))
         .map_err(NvstUdpReceiverError::Configure)?;
@@ -6638,44 +6789,44 @@ fn finish_nvst_input_handshake(
     true
 }
 
+/// Sends one native input packet through the bounded delivery queue. A write the channel
+/// defers waits in the queue and the stream goes on. Returns false when input can no longer be
+/// delivered (the queue is full, the channel closed, or the packet is malformed), so the caller
+/// stops the stream rather than leave a key or button held. With a `reply`, the caller learns
+/// the result and the stream goes on.
 fn send_nvst_captured_input(
     codec: &mut NvstInputCodec,
+    delivery: &mut NvstInputDelivery,
     bytes: &[u8],
     timestamp_us: u64,
     reply: Option<mpsc::SyncSender<Result<(), TransportError>>>,
     input_ready: &AtomicBool,
     event_sender: &Sender<NvstReceiveEvent>,
-    mut send: impl FnMut(&NvstEncodedInput) -> bool,
+    send: impl FnMut(&NvstEncodedInput) -> NvstInputWrite,
 ) -> bool {
-    let previous_codec = codec.clone();
-    let result = codec
-        .encode(bytes, timestamp_us)
-        .map_err(|error| error.to_string())
-        .and_then(|messages| {
-            for message in messages {
-                if !send(&message) {
-                    return Err(format!(
-                        "input packet could not be queued on {:?}",
-                        message.route
-                    ));
-                }
-            }
-            Ok(())
-        });
-    let failed = result.is_err();
-    if let Err(error) = &result {
-        *codec = previous_codec;
-        opennow_streamer_protocol::rlog!(Warn, "input_packet_rejected", "error={error} next=drop_packet");
-    }
+    let result = delivery.submit(codec, bytes, timestamp_us, send);
+    let fatal = match &result {
+        Ok(()) => false,
+        Err(NvstInputDeliveryError::Encoding(error)) => {
+            opennow_streamer_protocol::rlog!(Warn, "input_packet_rejected", "error={error} next=stop_stream");
+            true
+        }
+        Err(NvstInputDeliveryError::Exhausted) => {
+            let snapshot = delivery.snapshot();
+            opennow_streamer_protocol::rlog!(Error, "input_queue_exhausted", "pending={} pending_bytes={} deferred={} next=stop_stream",
+                snapshot.pending_messages, snapshot.pending_bytes, snapshot.deferred_writes);
+            true
+        }
+        Err(NvstInputDeliveryError::Closed) => {
+            opennow_streamer_protocol::rlog!(Error, "input_channel_closed", "next=stop_stream");
+            true
+        }
+    };
     if let Some(reply) = reply {
         let _ = reply.send(result.map_err(|_| TransportError::InputNotReady));
         return true;
     }
-    if !failed
-        || native_input_types(bytes).is_ok_and(|types| {
-            !types.is_empty() && types.into_iter().all(native_input_type_is_motion)
-        })
-    {
+    if !fatal {
         return true;
     }
     input_ready.store(false, Ordering::Release);
@@ -6698,7 +6849,8 @@ impl Drop for EndpointGuard {
 
 const SONY_SHUTDOWN_FLUSH_BUDGET: Duration = Duration::from_millis(50);
 
-fn queue_hid_shutdown(hid_session: &mut HidSession, channels: NvstInputChannels, rtc: &mut Rtc) {
+fn queue_hid_shutdown(hid_session: &mut HidSession, channels: NvstInputChannels, rtc: &mut Rtc) -> bool {
+    let mut queued = true;
     for outbound in hid_session.retire_all() {
         let command = match outbound {
             HidOutbound::Release { low_id, bytes } => sony_report_command(low_id, &bytes),
@@ -6708,9 +6860,10 @@ fn queue_hid_shutdown(hid_session: &mut HidSession, channels: NvstInputChannels,
             HidOutbound::Attach { .. } | HidOutbound::Report { .. } => None,
         };
         if let Some(command) = command {
-            let _ = channels.send_control_teardown(rtc, &command);
+            queued &= channels.send_control_teardown(rtc, &command);
         }
     }
+    queued
 }
 
 fn forward_rtc_outputs<F: FnMut(&Output)>(rtc: &mut Rtc, mut transmit: F, budget: Duration) {
@@ -6764,7 +6917,7 @@ fn pump_hid_pending(
         let retirement = input_codec.set_rich_slot_mask(mask, timestamp_us);
         let mut failed = false;
         for message in &retirement {
-            if !channels.send_encoded(rtc, message) {
+            if !channels.send_encoded(rtc, message).is_sent() {
                 failed = true;
                 break;
             }
@@ -6897,6 +7050,7 @@ fn run_nvst_webrtc_bundle(
     let mut outbound_datagrams = 0_u64;
     let mut hole_punch_pings = 0_u64;
     let mut ping_tracker = StreamPingTracker::default();
+    let mut keepalive_sends = crate::nvst_keepalive_send::KeepaliveSendHealth::default();
     let mut ice_responses = IceResponseTracker::default();
     let mut ice_ping_responses = 0;
     let mut last_hole_punch = Instant::now() - PING_INTERVAL_BEFORE_CONNECTION;
@@ -6935,6 +7089,7 @@ fn run_nvst_webrtc_bundle(
     let mut hid_published_mask = 0_u16;
     let mut input_state = NvstInputChannelState::default();
     let mut input_codec = NvstInputCodec::default();
+    let mut input_delivery = NvstInputDelivery::default();
     let mut last_input_types = Vec::new();
     let mut mouse_motion_packets = 0_u64;
     let mut cursor_capture = NvstCursorCapture::default();
@@ -6951,6 +7106,7 @@ fn run_nvst_webrtc_bundle(
         if let Some(ready) = upstream_ready.as_ref() {
             match ready.try_recv() {
                 Ok(()) => {
+                    feedback.complete_play(now);
                     upstream_allowed = true;
                     upstream_ready = None;
                     control_keepalive_at = now;
@@ -6959,7 +7115,6 @@ fn run_nvst_webrtc_bundle(
                     }
                 }
                 Err(TryRecvError::Disconnected) => {
-                    rtc.disconnect();
                     forward_optional(&event_sender, receiver.stop());
                     break 'bundle;
                 }
@@ -7056,6 +7211,7 @@ fn run_nvst_webrtc_bundle(
                             .unwrap_or(u64::MAX);
                         if !send_nvst_captured_input(
                             &mut input_codec,
+                            &mut input_delivery,
                             &bytes,
                             timestamp_us,
                             reply,
@@ -7071,7 +7227,6 @@ fn run_nvst_webrtc_bundle(
                                 channels.send_encoded(&mut rtc, message)
                             },
                         ) {
-                            rtc.disconnect();
                             forward_optional(&event_sender, receiver.stop());
                             break 'bundle;
                         }
@@ -7080,26 +7235,6 @@ fn run_nvst_webrtc_bundle(
                     }
                 }
                 Ok(UdpReceiverCommand::Stop) | Err(TryRecvError::Disconnected) => {
-                    if let (Some(_), Some(hid_session), Some(channels)) =
-                        (hid_runtime.as_ref(), hid_session.as_mut(), input_channels)
-                    {
-                        queue_hid_shutdown(hid_session, channels, &mut rtc);
-                        forward_rtc_outputs(
-                            &mut rtc,
-                            |output| {
-                                if let Output::Transmit(transmit) = output {
-                                    let _ = socket.send_to(&transmit.contents, bundle_peer);
-                                }
-                            },
-                            SONY_SHUTDOWN_FLUSH_BUDGET,
-                        );
-                    }
-                    if let Some(hid_runtime) = hid_runtime.as_ref()
-                        && let Some(generation) = hid_runtime.session_generation()
-                    {
-                        hid_runtime.unbind_session(generation);
-                    }
-                    rtc.disconnect();
                     forward_optional(&event_sender, receiver.stop());
                     break 'bundle;
                 }
@@ -7130,6 +7265,23 @@ fn run_nvst_webrtc_bundle(
         }
         if upstream_allowed
             && input_state.is_ready()
+            && let Some(channels) = input_channels
+            && !input_delivery.is_empty()
+            && let Err(error) = input_delivery.flush(|message| channels.send_encoded(&mut rtc, message))
+        {
+            opennow_streamer_protocol::rlog!(Error, "input_channel_closed", "error={error:?} next=stop_stream");
+            input_ready.store(false, Ordering::Release);
+            let _ = event_sender.send(NvstReceiveEvent::InputUnavailable(
+                "discrete input delivery failed; stopping to prevent stuck input".to_owned(),
+            ));
+            forward_optional(&event_sender, receiver.stop());
+            break 'bundle;
+        }
+        // Rich HID reports wait until queued discrete input has gone out, so they cannot
+        // overtake a release that is still waiting.
+        if upstream_allowed
+            && input_state.is_ready()
+            && input_delivery.is_empty()
             && let (Some(hid_runtime), Some(hid_session), Some(channels)) =
                 (hid_runtime.as_ref(), hid_session.as_mut(), input_channels)
         {
@@ -7152,7 +7304,6 @@ fn run_nvst_webrtc_bundle(
                     "sony hid output could not be queued; stopping to prevent stuck input"
                         .to_owned(),
                 ));
-                rtc.disconnect();
                 forward_optional(&event_sender, receiver.stop());
                 break 'bundle;
             }
@@ -7181,11 +7332,14 @@ fn run_nvst_webrtc_bundle(
                     if getrandom::fill(&mut ice_tid).is_ok() {
                         let ice = build_stun_binding_request(credentials, &ice_tid);
                         ice_bytes = ice.len();
-                        if let Err(error) = socket.send_to(&ice, bundle_peer) {
-                            if udp_icmp_port_unreachable(&error) {
-                                continue;
-                            }
-                            opennow_streamer_protocol::rlog!(Error, "ice_send_failed", "error={error} next=continue");
+                        if let KeepaliveSendOutcome::Stop(error) = keepalive_sends.record(
+                            socket.send_to(&ice, bundle_peer),
+                            Instant::now(),
+                            receiver.config.timeout,
+                            "bundle-ice-send",
+                            local_port,
+                        ) {
+                            log_udp_error("bundle-ice-send", local_port, &error);
                             forward_optional(&event_sender, receiver.stop());
                             break 'bundle;
                         }
@@ -7201,16 +7355,23 @@ fn run_nvst_webrtc_bundle(
                     &natt_tid,
                 );
                 let sent_at = Instant::now();
-                if let Err(error) = socket.send_to(&natt, bundle_peer) {
-                    if !udp_icmp_port_unreachable(&error) {
-                        opennow_streamer_protocol::rlog!(Error, "natt_send_failed", "error={error} next=continue");
+                match keepalive_sends.record(
+                    socket.send_to(&natt, bundle_peer),
+                    sent_at,
+                    receiver.config.timeout,
+                    "bundle-natt-send",
+                    local_port,
+                ) {
+                    KeepaliveSendOutcome::Sent => {
+                        ping_tracker.sent(natt_tid, sent_at);
+                        Some(natt)
+                    }
+                    KeepaliveSendOutcome::Skipped => None,
+                    KeepaliveSendOutcome::Stop(error) => {
+                        log_udp_error("bundle-natt-send", local_port, &error);
                         forward_optional(&event_sender, receiver.stop());
                         break 'bundle;
                     }
-                    None
-                } else {
-                    ping_tracker.sent(natt_tid, sent_at);
-                    Some(natt)
                 }
             } else {
                 None
@@ -7264,6 +7425,7 @@ fn run_nvst_webrtc_bundle(
                     break;
                 };
                 if frame_pacing_feedback
+                    && feedback.player.server_pacing_enabled()
                     && now.duration_since(last_frame_pacing_send) >= FRAME_PACING_INTERVAL
                 {
                     // Packet-completion intervals are intentionally bursty and are not display
@@ -7314,9 +7476,13 @@ fn run_nvst_webrtc_bundle(
                 "INFO",
                 "nvst-bundle",
                 &format!(
-                    "{} local_port={local_port} peer_port={} inbound={inbound_datagrams} outbound={outbound_datagrams} pings={hole_punch_pings} dtls_ready={dtls_ready} sctp_started={sctp_started} frame_ack={} pacing={frame_pacing_reports_sent} qos={} videoBytesAssembled={} qosBweKbps={} qosUtilPercent={} qosOwdUs={} qosJitterUs={}",
+                    "{} local_port={local_port} peer_port={} inbound={inbound_datagrams} outbound={outbound_datagrams} pings={hole_punch_pings} keepalive_deferred={} input_pending={} input_deferred={} motion_dropped={} dtls_ready={dtls_ready} sctp_started={sctp_started} frame_ack={} pacing={frame_pacing_reports_sent} qos={} videoBytesAssembled={} qosBweKbps={} qosUtilPercent={} qosOwdUs={} qosJitterUs={}",
                     receiver.stats_line(control_stats_origin),
                     bundle_peer.port(),
+                    keepalive_sends.deferred_total,
+                    input_delivery.snapshot().pending_messages,
+                    input_delivery.snapshot().deferred_writes,
+                    input_delivery.snapshot().dropped_motion,
                     control_reports.frame_acks_sent,
                     control_reports.qos_reports_sent,
                     feedback.completed_frame_bytes.load(Ordering::Acquire),
@@ -7721,7 +7887,6 @@ fn run_nvst_webrtc_bundle(
                                         let _ = event_sender.send(NvstReceiveEvent::Dropped(
                                             NvstDropReason::MediaConsumerClosed,
                                         ));
-                                        rtc.disconnect();
                                         forward_optional(&event_sender, receiver.stop());
                                         break 'bundle;
                                     }
@@ -7744,7 +7909,6 @@ fn run_nvst_webrtc_bundle(
                                     &mut video_delivery_gap,
                                     event,
                                 ) {
-                                    rtc.disconnect();
                                     forward_optional(&event_sender, receiver.stop());
                                     break 'bundle;
                                 }
@@ -7897,25 +8061,30 @@ fn run_nvst_webrtc_bundle(
         }
         forward_optional(&event_sender, timeout);
     }
+    // Every exit lands here, so held HID buttons are released and the releases get up to
+    // 50 ms to leave before the bundle closes. Before, only a Stop command flushed them; an exit
+    // on a socket or input error disconnected first, so a held trigger stayed pressed on the seat
+    // (upstream ac445daa).
     if let Some(hid_runtime) = hid_runtime.as_ref() {
         if let (Some(hid_session), Some(channels)) = (hid_session.as_mut(), input_channels) {
-            for outbound in hid_session.retire_all() {
-                let command = match outbound {
-                    HidOutbound::Release { low_id, bytes } => sony_report_command(low_id, &bytes),
-                    HidOutbound::Removal { low_id } => {
-                        sony_device_change_command(SonyDeviceControl::Removal, low_id)
-                    }
-                    HidOutbound::Attach { .. } | HidOutbound::Report { .. } => None,
-                };
-                if let Some(command) = command {
-                    let _ = channels.send_control_teardown(&mut rtc, &command);
-                }
+            if !queue_hid_shutdown(hid_session, channels, &mut rtc) {
+                opennow_streamer_protocol::rlog!(Warn, "hid_release_not_queued", "next=close_bundle");
             }
+            forward_rtc_outputs(
+                &mut rtc,
+                |output| {
+                    if let Output::Transmit(transmit) = output {
+                        let _ = socket.send_to(&transmit.contents, bundle_peer);
+                    }
+                },
+                SONY_SHUTDOWN_FLUSH_BUDGET,
+            );
         }
         if let Some(generation) = hid_runtime.session_generation() {
             hid_runtime.unbind_session(generation);
         }
     }
+    rtc.disconnect();
 }
 
 fn run_nvst_udp_receiver(
@@ -7954,6 +8123,7 @@ fn run_nvst_udp_receiver(
     let mut last_ping = Instant::now() - PING_INTERVAL_BEFORE_CONNECTION;
     let mut pings_sent = 0_u64;
     let mut ping_tracker = StreamPingTracker::default();
+    let mut keepalive_sends = crate::nvst_keepalive_send::KeepaliveSendHealth::default();
     let mut inbound_datagrams = 0_u64;
     let mut handled_stun = 0_u64;
     let mut invalid_stun = 0_u64;
@@ -8011,29 +8181,39 @@ fn run_nvst_udp_receiver(
                     &transaction_id,
                 );
                 let sent_at = Instant::now();
-                if let Err(error) = socket.send_to(&ping, receiver.config.video_peer) {
-                    if !udp_icmp_port_unreachable(&error) {
+                match keepalive_sends.record(
+                    socket.send_to(&ping, receiver.config.video_peer),
+                    sent_at,
+                    receiver.config.timeout,
+                    "video-natt-send",
+                    local_port,
+                ) {
+                    KeepaliveSendOutcome::Sent => {
+                        pings_sent += 1;
+                        ping_tracker.sent(transaction_id, sent_at);
+                    }
+                    KeepaliveSendOutcome::Skipped => {}
+                    KeepaliveSendOutcome::Stop(error) => {
                         log_udp_error("video-natt-send", local_port, &error);
-                        opennow_streamer_protocol::rlog!(Error, "natt_send_failed", "error={error} next=continue");
                         forward_optional(&event_sender, receiver.stop());
                         return;
                     }
-                } else {
-                    pings_sent += 1;
                 }
-                ping_tracker.sent(transaction_id, sent_at);
             } else {
-                if let Err(error) =
-                    socket.send_to(&receiver.config.ping_payload, receiver.config.video_peer)
-                {
-                    if !udp_icmp_port_unreachable(&error) {
+                match keepalive_sends.record(
+                    socket.send_to(&receiver.config.ping_payload, receiver.config.video_peer),
+                    now,
+                    receiver.config.timeout,
+                    "video-ping-send",
+                    local_port,
+                ) {
+                    KeepaliveSendOutcome::Sent => pings_sent += 1,
+                    KeepaliveSendOutcome::Skipped => {}
+                    KeepaliveSendOutcome::Stop(error) => {
                         log_udp_error("video-ping-send", local_port, &error);
-                        opennow_streamer_protocol::rlog!(Error, "ping_send_failed", "error={error} next=continue");
                         forward_optional(&event_sender, receiver.stop());
                         return;
                     }
-                } else {
-                    pings_sent += 1;
                 }
             }
             last_ping = now;
@@ -8146,6 +8326,20 @@ fn run_nvst_udp_receiver(
             }
         }
         let now = Instant::now();
+        for event in receiver.poll_recovery(now) {
+            if !forward_receive_event(
+                &media_consumer,
+                &event_sender,
+                &feedback,
+                transport_origin,
+                now,
+                &mut video_delivery_gap,
+                event,
+            ) {
+                forward_optional(&event_sender, receiver.stop());
+                return;
+            }
+        }
         if let Some(report) = receiver.poll_receiver_report(now) {
             if let Err(error) = socket.send_to(&report, receiver.config.video_peer) {
                 if !udp_icmp_port_unreachable(&error) {
@@ -8163,9 +8357,10 @@ fn run_nvst_udp_receiver(
                 "INFO",
                 "nvst-video",
                 &format!(
-                    "{} local_port={local_port} peer_port={} inbound={inbound_datagrams} pings={pings_sent} rr={receiver_reports_sent} stun_ok={handled_stun} stun_invalid={invalid_stun} wrong_source={wrong_source}",
+                    "{} local_port={local_port} peer_port={} inbound={inbound_datagrams} pings={pings_sent} keepalive_deferred={} rr={receiver_reports_sent} stun_ok={handled_stun} stun_invalid={invalid_stun} wrong_source={wrong_source}",
                     receiver.stats_line(stats_origin),
-                    receiver.config.video_peer.port()
+                    receiver.config.video_peer.port(),
+                    keepalive_sends.deferred_total
                 ),
             );
             opennow_streamer_protocol::rlog!(Debug, "rx_stats", "{} inbound={inbound_datagrams} pings={pings_sent} rr={receiver_reports_sent}",
@@ -8470,6 +8665,9 @@ mod tests {
     mod recovery_tests {
         include!("nvst_recovery_tests.rs");
     }
+    mod frame_header_tests {
+        include!("nvst_frame_header_tests.rs");
+    }
     mod progress_tests {
         include!("nvst_progress_tests.rs");
     }
@@ -8490,7 +8688,31 @@ mod tests {
     const TEST_PEER: &str = "192.0.2.20";
 
     #[test]
-    fn asynchronous_discrete_input_write_rejection_requests_terminal_shutdown() {
+    fn a_deferred_discrete_write_waits_and_the_stream_goes_on() {
+        for input_type in [3_u32, 4, 8, 9, 10] {
+            let mut packet = vec![0; if input_type == 10 { 22 } else { 18 }];
+            packet[..4].copy_from_slice(&input_type.to_le_bytes());
+            let mut delivery = NvstInputDelivery::default();
+            let ready = AtomicBool::new(true);
+            let (events, received) = mpsc::channel();
+            assert!(send_nvst_captured_input(
+                &mut NvstInputCodec::default(),
+                &mut delivery,
+                &packet,
+                1,
+                None,
+                &ready,
+                &events,
+                |_| NvstInputWrite::Deferred,
+            ));
+            assert!(ready.load(Ordering::Acquire));
+            assert!(received.try_recv().is_err());
+            assert_eq!(delivery.snapshot().pending_messages, 1, "type {input_type}");
+        }
+    }
+
+    #[test]
+    fn a_closed_input_channel_requests_terminal_shutdown() {
         for input_type in [3_u32, 4, 8, 9, 10] {
             let mut packet = vec![0; if input_type == 10 { 22 } else { 18 }];
             packet[..4].copy_from_slice(&input_type.to_le_bytes());
@@ -8500,6 +8722,7 @@ mod tests {
             let mut writes = 0;
             assert!(!send_nvst_captured_input(
                 &mut codec,
+                &mut NvstInputDelivery::default(),
                 &packet,
                 1,
                 None,
@@ -8511,7 +8734,7 @@ mod tests {
                         message.route,
                         super::super::nvst_input::NvstInputRoute::ControlReliable
                     );
-                    false
+                    NvstInputWrite::Closed
                 },
             ));
             assert_eq!(writes, 1);
@@ -8534,6 +8757,7 @@ mod tests {
             let mut writes = 0;
             assert!(send_nvst_captured_input(
                 &mut NvstInputCodec::default(),
+                &mut NvstInputDelivery::default(),
                 &packet,
                 1,
                 None,
@@ -8541,7 +8765,7 @@ mod tests {
                 &events,
                 |_| {
                     writes += 1;
-                    false
+                    NvstInputWrite::Deferred
                 },
             ));
             assert_eq!(writes, 1);
@@ -8559,12 +8783,13 @@ mod tests {
         let (reply, result) = mpsc::sync_channel(1);
         assert!(send_nvst_captured_input(
             &mut NvstInputCodec::default(),
+            &mut NvstInputDelivery::default(),
             &packet,
             1,
             Some(reply),
             &ready,
             &events,
-            |_| false,
+            |_| NvstInputWrite::Closed,
         ));
         assert!(matches!(
             result.try_recv().unwrap(),
@@ -8583,6 +8808,7 @@ mod tests {
         let mut writes = 0;
         assert!(send_nvst_captured_input(
             &mut NvstInputCodec::default(),
+            &mut NvstInputDelivery::default(),
             &packet,
             1,
             None,
@@ -8590,7 +8816,7 @@ mod tests {
             &events,
             |_| {
                 writes += 1;
-                true
+                NvstInputWrite::Sent
             },
         ));
         assert_eq!(writes, 1);
@@ -8604,6 +8830,7 @@ mod tests {
         let (events, received) = mpsc::channel();
         assert!(!send_nvst_captured_input(
             &mut NvstInputCodec::default(),
+            &mut NvstInputDelivery::default(),
             &[4, 0, 0, 0],
             1,
             None,
@@ -8619,7 +8846,7 @@ mod tests {
     }
 
     #[test]
-    fn input_write_rejection_restores_gamepad_codec_after_partial_batch() {
+    fn a_gamepad_batch_whose_second_write_is_deferred_keeps_the_sent_half() {
         let mut packet = vec![0; 38];
         packet[..4].copy_from_slice(&12_u32.to_le_bytes());
         packet[4..6].copy_from_slice(&26_u16.to_le_bytes());
@@ -8629,26 +8856,34 @@ mod tests {
         let mut codec = NvstInputCodec::default();
         let ready = AtomicBool::new(true);
         let (events, received) = mpsc::channel();
-        let mut writes = 0;
-        assert!(!send_nvst_captured_input(
+        let mut delivery = NvstInputDelivery::default();
+        let mut sent = Vec::new();
+        assert!(send_nvst_captured_input(
             &mut codec,
+            &mut delivery,
             &packet,
             1,
             None,
             &ready,
             &events,
-            |_| {
-                writes += 1;
-                writes == 1
+            |message| {
+                if sent.is_empty() {
+                    sent.push(message.clone());
+                    NvstInputWrite::Sent
+                } else {
+                    NvstInputWrite::Deferred
+                }
             },
         ));
-        assert_eq!(writes, 2);
-        assert!(!ready.load(Ordering::Acquire));
-        assert!(matches!(
-            received.try_recv().unwrap(),
-            NvstReceiveEvent::InputUnavailable(_)
-        ));
-        assert_eq!(codec.encode(&packet, 1).unwrap(), expected);
+        assert!(ready.load(Ordering::Acquire));
+        assert!(received.try_recv().is_err());
+        delivery
+            .flush(|message| {
+                sent.push(message.clone());
+                NvstInputWrite::Sent
+            })
+            .unwrap();
+        assert_eq!(sent, expected, "the first half is not sent twice");
     }
 
     #[test]
@@ -8670,6 +8905,7 @@ mod tests {
         let (events, received) = mpsc::channel();
         assert!(!send_nvst_captured_input(
             &mut codec,
+            &mut NvstInputDelivery::default(),
             &packet,
             1,
             None,
@@ -10964,10 +11200,16 @@ mod tests {
         };
         let mut assembler = VideoAccessUnitAssembler::new(NvstVideoCodec::H264, 4096);
         let frame = assembler
-            .push(header, 90_000, &[0x81, 0x08, 0, 0, 0, 1, 0x61, 0xaa])
+            .push(header, 90_000, &[0x01, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x61, 0xaa])
             .expect("source packet")
             .expect("complete frame");
         assert_eq!(frame.bytes, [0, 0, 0, 1, 0x61, 0xaa]);
+        // The 0x81 form announces an extension that this packet is too short to hold.
+        let mut assembler = VideoAccessUnitAssembler::new(NvstVideoCodec::H264, 4096);
+        assert_eq!(
+            assembler.push(header, 90_000, &[0x81, 0x08, 0, 0, 0, 1, 0x61, 0xaa]),
+            Err(NvstDropReason::MalformedFrameHeader)
+        );
     }
 
     #[test]
@@ -10980,13 +11222,20 @@ mod tests {
             fec_last_block: 0,
             is_fec: false,
         };
-        let payload = vec![0x81; MAX_GS_FRAME_HEADER_BYTES + 8];
+        let mut payload = vec![0xaa; MAX_GS_FRAME_HEADER_BYTES + 8];
+        payload[..2].copy_from_slice(b"GS");
         let mut assembler = VideoAccessUnitAssembler::new(NvstVideoCodec::H264, 4096);
 
         assert!(matches!(
             assembler.push(header, 90_000, &payload),
             Err(NvstDropReason::MissingAnnexBStartCode)
         ));
+        // A version-1 header claiming more bytes than the packet holds is malformed instead.
+        let payload = vec![0x81; MAX_GS_FRAME_HEADER_BYTES + 8];
+        assert_eq!(
+            assembler.push(header, 90_000, &payload),
+            Err(NvstDropReason::MalformedFrameHeader)
+        );
     }
 
     #[test]
@@ -11905,6 +12154,96 @@ mod tests {
             "a healthy completed block must retain the original packet allocation"
         );
         assert_eq!(reorder.blocks.len(), 1, "the successor stays buffered");
+    }
+
+    #[test]
+    fn fec_reorder_gives_up_on_a_stalled_head_block_from_the_timer_alone() {
+        fn packet(index: u64) -> RtpPacket {
+            let mut plaintext = vec![0_u8; RTP_FIXED_HEADER_LEN];
+            plaintext[0] = 0x80;
+            plaintext[1] = 96;
+            plaintext[2..4].copy_from_slice(&(index as u16).to_be_bytes());
+            plaintext[4..8].copy_from_slice(&90_000_u32.to_be_bytes());
+            plaintext[8..12].copy_from_slice(&1_u32.to_be_bytes());
+            RtpPacket {
+                index,
+                header: RtpHeader::parse(&plaintext).expect("RTP header"),
+                plaintext,
+                origin: RtpPacketOrigin::Authenticated,
+            }
+        }
+        fn layout(block_index: u8, shard_index: usize) -> FecPacketLayout {
+            FecPacketLayout {
+                frame_index: 7,
+                block_index,
+                last_block_index: 1,
+                shard_index,
+                data_shards: 2,
+                parity_shards: 1,
+            }
+        }
+
+        let started = Instant::now();
+        let mut reorder = FecReorderBuffer::new(48);
+        assert!(reorder.push(packet(100), layout(0, 0), started).ready.is_empty());
+        let lone = reorder.poll_deadline(started + MJOLNIR_REORDER_DEQUEUE_TIMEOUT * 2);
+        assert!(
+            lone.recovery.is_none() && lone.nack.is_none(),
+            "a lone block with no NACK in flight may still be arriving"
+        );
+
+        let gap_at = started + Duration::from_millis(1);
+        assert_eq!(reorder.push(packet(103), layout(1, 0), gap_at).nack, Some((101, 101)));
+        let early = reorder.poll_deadline(gap_at + MJOLNIR_REORDER_DEQUEUE_TIMEOUT - Duration::from_millis(1));
+        assert!(early.recovery.is_none(), "the deadline has not passed yet");
+        assert_eq!(early.nack, Some((101, 101)));
+
+        let expired = reorder.poll_deadline(gap_at + MJOLNIR_REORDER_DEQUEUE_TIMEOUT);
+        assert_eq!(
+            expired.recovery,
+            Some(NvstRecovery::PacketGap {
+                first_missing_index: 101,
+                last_missing_index: 101,
+            }),
+            "no later packet is needed to give up on the head block"
+        );
+    }
+
+    #[test]
+    fn reorder_gap_times_out_from_the_timer_without_a_later_packet() {
+        fn packet(index: u64) -> RtpPacket {
+            RtpPacket {
+                index,
+                header: RtpHeader {
+                    payload_type: 96,
+                    sequence_number: index as u16,
+                    timestamp: 90_000,
+                    ssrc: 1,
+                    payload_offset: RTP_FIXED_HEADER_LEN,
+                    has_padding: false,
+                    gs_video_header: None,
+                },
+                plaintext: vec![0; RTP_FIXED_HEADER_LEN],
+                origin: RtpPacketOrigin::Authenticated,
+            }
+        }
+        let started = Instant::now();
+        let mut reorder = RtpReorderBuffer::new(DEFAULT_REORDER_WINDOW);
+        assert_eq!(reorder.push(packet(1), started).ready.len(), 1);
+        assert!(reorder.poll_deadline(started + Duration::from_secs(1)).nack.is_none(), "no gap, nothing to do");
+
+        let gap_at = started + Duration::from_millis(1);
+        assert_eq!(reorder.push(packet(3), gap_at).nack, Some((2, 2)));
+        let early = reorder.poll_deadline(gap_at + MJOLNIR_REORDER_DEQUEUE_TIMEOUT - Duration::from_millis(1));
+        assert!(early.recovery.is_none() && early.ready.is_empty());
+
+        let expired = reorder.poll_deadline(gap_at + MJOLNIR_REORDER_DEQUEUE_TIMEOUT);
+        assert_eq!(
+            expired.recovery,
+            Some(NvstRecovery::PacketGap { first_missing_index: 2, last_missing_index: 2 })
+        );
+        assert_eq!(expired.ready.iter().map(|packet| packet.index).collect::<Vec<_>>(), [3]);
+        assert!(reorder.poll_deadline(gap_at + Duration::from_secs(1)).recovery.is_none(), "a gap is given up once");
     }
 
     #[test]

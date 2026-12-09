@@ -141,13 +141,15 @@ fn actual_writers_reserve_teardown_capacity_under_a_normal_flood() {
         "a normal write must not spend the teardown reservation"
     );
     assert!(
-        !channels.send_encoded(
-            &mut local,
-            &NvstEncodedInput {
-                route: NvstInputRoute::ControlReliable,
-                bytes: vec![0_u8; report_command.len()],
-            }
-        ),
+        !channels
+            .send_encoded(
+                &mut local,
+                &NvstEncodedInput {
+                    route: NvstInputRoute::ControlReliable,
+                    bytes: vec![0_u8; report_command.len()],
+                }
+            )
+            .is_sent(),
         "reliable encoded input must be normal traffic"
     );
 
@@ -423,7 +425,7 @@ fn sony_shutdown_flush_reaches_the_receiving_peer() {
     let mut snapshot = opennow_streamer_hid::SonySnapshot::neutral(0, 11, 1_000_000);
     snapshot.buttons = 0x1000;
     let (_, prior) = session.build_report(&snapshot).unwrap();
-    queue_hid_shutdown(&mut session, channels, &mut local);
+    assert!(queue_hid_shutdown(&mut session, channels, &mut local), "a live bundle queues every release");
     forward_rtc_outputs(
         &mut local,
         |output| {
@@ -465,6 +467,25 @@ fn sony_shutdown_flush_reaches_the_receiving_peer() {
     let report = &observed_release[observed_release.len() - 64..];
     assert_eq!(&report[10..12], &prior[10..12]);
     assert_eq!(report[0], 0x01);
+}
+
+/// Why the bundle loop now disconnects only after the HID flush: a release queued on a
+/// disconnected bundle is lost, which is what every error exit used to do (upstream ac445daa).
+#[test]
+fn a_hid_release_queued_after_disconnect_is_reported_lost() {
+    let (mut local, _peer, channels, _peer_channels) = connect_bundle_pair();
+    let mut session = HidSession::new(SonyCapability {
+        server_mask: 5,
+        ..SonyCapability::default()
+    });
+    session
+        .adopt(opennow_streamer_hid::SdlDeviceClaim::new(0, 11, 0x054c, 0x05c4).unwrap())
+        .unwrap();
+    let mut snapshot = opennow_streamer_hid::SonySnapshot::neutral(0, 11, 1_000_000);
+    snapshot.buttons = 0x1000;
+    session.build_report(&snapshot).unwrap();
+    local.disconnect();
+    assert!(!queue_hid_shutdown(&mut session, channels, &mut local));
 }
 
 #[test]

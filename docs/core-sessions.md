@@ -27,21 +27,33 @@ An active seat blocks another create with `session_update_busy`. A create whose 
 be read (the request was sent and the connection dropped or timed out, a 2xx body that is not
 JSON, or success without a session ID) fails with `session_create_outcome_unknown`: a seat may
 exist. Every further create then fails with the same code until the account is checked.
-`session.remote.list` completing with no seat for that app clears the block; so does a
-`session.stop` of the seat it found. A refused connection never reached CloudMatch and stays
+`session.remote.list` clears the block only when every region answered, including the create's
+own base, and no seat for that app was found; a timed-out region or a malformed session entry
+keeps it. A `session.stop` of the seat it found also clears it. A refused connection never reached CloudMatch and stays
 `network_error`. The block is held in memory only. An HTTP 500 or status 4 carrying
 `8A960000` (CloudMatch capacity exhausted or the VM still deprovisioning) fails with
-`session_capacity_unavailable`, which means no seat was created and a later retry is safe. The result is
+`session_capacity_unavailable`, which means no seat was created and a later retry is safe. The code is
+read in every form CloudMatch sends it (unsigned, negative signed, decimal or hex string), and
+CloudMatch error messages end in the code as `(Error code: 0x8A960000)`. A `network_error` message
+ends in the stage that failed: `(dns)`, `(connect)`, `(tls)` or `(timeout)`. The result is
 `{session, scope}`. A successful create must be acknowledged with `{"type":"ack","id":"<id>"}`
 within ten seconds; an unacknowledged fresh allocation is deleted by the CloudMatch owner. A
 create response is not also broadcast as `session.changed`. Cleanup failure retains the seat
 and reports `session_cleanup_pending` (also as the `session.cleanup.pending` event); the failed
 cleanup record in `pending-session-cleanup.json` contains no tokens.
+A retained cleanup is retried, not refused forever: list sessions with the seat's original
+account, and if that finds the seat (`allocation_cleanup_rediscovered`) the next `session.stop`
+GETs it, checks its id and DELETEs it (`allocation_cleanup_retry`); a GET answered 404 clears it.
+If a complete list no longer finds the seat, the record is cleared (`allocation_cleanup_absent`).
+Without that list first, `session.stop` still answers `session_cleanup_pending`.
 
 `session.poll`, `session.stop`, `session.claim`, `session.ad.report`, `session.active.get` and
 `session.remote.list` operate on the seat owned by the current account and provider. Another
 seat or owner fails with `session_owner_mismatch`. `session.poll` with `recoveryMode: true`
-does not broadcast `session.changed`. Raw CloudMatch status 7 is `phase: "finished"` with a
+does not broadcast `session.changed`. A poll answered with a different session id fails
+(`session_poll_mismatch`) instead of storing that seat. `session.claim` checks for cancel before
+it installs the seat, and sets the keyboard layout only when RESUME was accepted (log
+`session_claim_completed layout_applied=`). Raw CloudMatch status 7 is `phase: "finished"` with a
 `termination` object (`source: "cloudmatch-session-status"`, `resumable: false`); an exact-seat
 GET that returns 404 yields `session: null` with a top-level termination
 (`source: "cloudmatch-http"`, `httpStatus: 404`).
@@ -76,6 +88,8 @@ Steps do not form a fixed sequence and give no percentage; unknown values mean n
 | 6 | Waiting for cloud storage |
 | missing or other | Preparing the game |
 
+`queuePosition` is the first positive value of `seatSetupInfo.queuePosition`, then the top-level,
+`sessionProgress` and `progressInfo` ones (2026-12-09, `upstream-sync-2026-12-09.md`).
 A positive `queuePosition` keeps the queue meaning unless the server reports step 5 or 6. These numbers are
 not the streamer's own session-setup states; do not mix the two.
 

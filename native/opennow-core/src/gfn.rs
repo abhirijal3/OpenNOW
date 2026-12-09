@@ -19,6 +19,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(test)]
 mod routing_tests;
+#[cfg(test)]
+mod auth_restore_tests;
 
 const DEFAULT_IDP_ID: &str = "PDiAhv2kJTFeQ7WOPqiQ2tRZ7lGhR2X11dXvM4TZSxg";
 const DEFAULT_STREAMING_URL: &str = "https://prod.cloudmatchbeta.nvidiagrid.net/";
@@ -310,6 +312,8 @@ struct ServiceState {
     attempts: HashMap<String, DeviceAttempt>,
     session: Option<AuthSession>,
     restore_attempted: bool,
+    restore_retry_at: Option<Instant>,
+    restore_failures: u32,
     persistence_state: String,
     persistence_intent: PersistenceIntent,
     generation: u64,
@@ -323,11 +327,40 @@ pub struct ServiceError {
     pub message: String,
 }
 
+/// The transport stage a failed request stopped at, found by walking the error's causes.
+fn transport_failure(error: &reqwest::Error) -> Option<&'static str> {
+    if error.is_timeout() {
+        return Some("timeout");
+    }
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        if cause.to_string() == "dns error" {
+            return Some("dns");
+        }
+        if cause.is::<rustls::Error>() {
+            return Some("tls");
+        }
+        source = match cause.downcast_ref::<std::io::Error>() {
+            Some(io) => io.get_ref().map(|inner| inner as _),
+            None => cause.source(),
+        };
+    }
+    error.is_connect().then_some("connect")
+}
+
 impl ServiceError {
+    /// A request that never got an HTTP answer. The message names the stage that failed (`dns`,
+    /// `connect`, `tls` or `timeout`) so a log line alone says whether the POP could not resolve,
+    /// reach, or handshake with NVIDIA: `Server info failed: error sending request (dns)`. The URL
+    /// is never included. From upstream OpenNOW a6ddb3f5; see `docs/upstream-sync-2026-12-09.md`.
     pub(crate) fn network(context: &str, error: reqwest::Error) -> Self {
+        let error = error.without_url();
         Self {
             code: "network_error",
-            message: format!("{context}: {}", error.without_url()),
+            message: match transport_failure(&error) {
+                Some(stage) => format!("{context}: {error} ({stage})"),
+                None => format!("{context}: {error}"),
+            },
         }
     }
 
@@ -934,38 +967,66 @@ impl GfnService {
         Ok(self.auth_envelope(&state, session.as_ref(), refresh))
     }
 
+    /// Loads the saved sign-in once. Before, one failed vault read (a locked or briefly
+    /// unreadable file) left the core signed out until it restarted. Now a failure retries after
+    /// 1 s, doubling to at most 30 s; a sign-in, sign-out or revoke still ends the retrying.
+    /// Ported from upstream ef614b3d.
+    fn restore_session_locked_with(
+        &self,
+        now: Instant,
+        load: impl FnOnce() -> Result<Option<AuthSession>, String>,
+    ) {
+        {
+            let mut state = self.state.lock().expect("GFN state poisoned");
+            if state.session.is_some()
+                || state.restore_attempted
+                || state.restore_retry_at.is_some_and(|retry_at| now < retry_at)
+            {
+                return;
+            }
+            state.restore_attempted = true;
+        }
+        let loaded = load();
+        let mut state = self.state.lock().expect("GFN state poisoned");
+        if state.session.is_some() {
+            return;
+        }
+        match loaded {
+            Ok(session) => {
+                state.persistence_state = session
+                    .as_ref()
+                    .map(|session| self.vault.persistence_state(session))
+                    .unwrap_or("none")
+                    .to_owned();
+                state.persistence_intent = PersistenceIntent::SecureStore;
+                state.generation += 1;
+                state.session = session;
+                state.restore_retry_at = None;
+                state.restore_failures = 0;
+            }
+            Err(error) => {
+                let delay = Duration::from_secs((1u64 << state.restore_failures.min(5)).min(30));
+                state.restore_failures = state.restore_failures.saturating_add(1);
+                crate::rlog::rlog!(
+                    Warn,
+                    "saved_session_unavailable",
+                    "error={error} attempt={} next=retry_in_ms:{}",
+                    state.restore_failures,
+                    delay.as_millis()
+                );
+                state.persistence_state = "unavailable".to_owned();
+                state.restore_attempted = false;
+                state.restore_retry_at = Some(now + delay);
+            }
+        }
+    }
+
     fn resolve_session_locked(
         &self,
         purpose: TokenPurpose,
         force: bool,
     ) -> Result<(Option<AuthSession>, Value), ServiceError> {
-        {
-            let mut state = self.state.lock().expect("GFN state poisoned");
-            if state.session.is_none() && !state.restore_attempted {
-                state.restore_attempted = true;
-                drop(state);
-                match self.vault.load_active() {
-                    Ok(session) => {
-                        let mut state = self.state.lock().expect("GFN state poisoned");
-                        state.persistence_state = session
-                            .as_ref()
-                            .map(|session| self.vault.persistence_state(session))
-                            .unwrap_or("none")
-                            .to_owned();
-                        state.persistence_intent = PersistenceIntent::SecureStore;
-                        state.generation += 1;
-                        state.session = session;
-                    }
-                    Err(error) => {
-                        crate::rlog::rlog!(Warn, "saved_session_unavailable", "error={error} next=sign_in_again");
-                        self.state
-                            .lock()
-                            .expect("GFN state poisoned")
-                            .persistence_state = "unavailable".to_owned();
-                    }
-                }
-            }
-        }
+        self.restore_session_locked_with(Instant::now(), || self.vault.load_active());
         let current = self
             .state
             .lock()

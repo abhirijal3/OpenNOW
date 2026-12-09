@@ -3,7 +3,7 @@
 What NVIDIA's own client did in one logged session, kept as evidence for tuning our client side. Source: the
 GeForce NOW install's `geronimo.log`, `debug.log` and `sharedstorage.json`, build 2.0.87.131, Geronimo branch
 `gs_04_90`. Only logs were read; no binary was disassembled. A later build can change command IDs and keep the
-same log strings. The macOS client is in `gfn-macos-client-architecture.md`, and line-cited proof is in
+same log strings. The macOS client is in protocol `docs/v2/gfn-macos-native-client.md`, and line-cited proof is in
 `~/Documents/Rasbari/protocol/gfn-ghidra/`.
 
 ## Video

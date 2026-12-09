@@ -95,6 +95,11 @@ impl PlayerFeedback {
     pub fn server_timing(&self) -> Option<[u8;12]> {
         *self.server_timing.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+    /// Whether GFN still wants 0x0203 frame-pacing reports. Its 0x0112 command turns them off
+    /// with byte 8 = 0; until one arrives the negotiated feedback mode decides (upstream 48d80fa6).
+    pub fn server_pacing_enabled(&self) -> bool {
+        self.server_timing().is_none_or(|timing| timing[8] == 1)
+    }
     pub fn active(&self) -> bool { self.active.load(Ordering::Acquire) }
     pub fn generation(&self) -> u64 { self.generation.load(Ordering::Acquire) }
     pub fn set_active(&self, active: bool) {
@@ -370,6 +375,9 @@ mod tests {
         f.set_active(true);f.set_active(false);f.set_active(true);assert_eq!(f.server_timing(),Some(disabled));
         disabled[8]=2;assert!(!f.observe_timing(&disabled));assert!(!f.observe_timing(&disabled[..11]));
         disabled[8]=0;disabled[4]=1;assert!(!f.observe_timing(&disabled));
+        let g=PlayerFeedback::default();assert!(g.server_pacing_enabled());
+        assert!(g.observe_timing(&enabled));assert!(g.server_pacing_enabled());
+        let mut off=enabled;off[8]=0;assert!(g.observe_timing(&off));assert!(!g.server_pacing_enabled());
     }
 
 }

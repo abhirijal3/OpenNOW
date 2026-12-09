@@ -1659,3 +1659,66 @@ fn create_requires_the_current_account_scope() {
     assert!(service.cloudmatch.active()["session"].is_null());
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn network_errors_name_the_failed_transport_stage_without_the_host() {
+    use std::io::{Read, Write};
+    use std::time::Duration;
+    struct UnresolvedHost;
+    impl reqwest::dns::Resolve for UnresolvedHost {
+        fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            Box::pin(std::future::ready(Err(
+                std::io::Error::new(std::io::ErrorKind::NotFound, "no such host").into(),
+            )))
+        }
+    }
+    let client = |builder: reqwest::blocking::ClientBuilder, timeout: Duration| {
+        builder.no_proxy().timeout(timeout).build().unwrap()
+    };
+    let failure = |client: reqwest::blocking::Client, url: String| {
+        ServiceError::network("Server info failed", client.get(url).send().unwrap_err())
+    };
+
+    let unresolved = failure(
+        client(
+            reqwest::blocking::Client::builder().dns_resolver(std::sync::Arc::new(UnresolvedHost)),
+            Duration::from_secs(10),
+        ),
+        "https://prod.cloudmatchbeta.nvidiagrid.net/v2/serverInfo".into(),
+    );
+    assert_eq!(unresolved.code, "network_error");
+    assert_eq!(unresolved.message, "Server info failed: error sending request (dns)");
+    assert!(!unresolved.message.contains("nvidiagrid"));
+
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = closed.local_addr().unwrap();
+    drop(closed);
+    let refused = failure(
+        client(reqwest::blocking::Client::builder(), Duration::from_secs(10)),
+        format!("http://{address}/v2/serverInfo"),
+    );
+    assert_eq!(refused.message, "Server info failed: error sending request (connect)");
+
+    let plaintext = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = plaintext.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = plaintext.accept().unwrap();
+        let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n");
+        let _ = stream.read(&mut [0; 1024]);
+    });
+    let handshake = failure(
+        client(reqwest::blocking::Client::builder(), Duration::from_secs(10)),
+        format!("https://{address}/v2/serverInfo"),
+    );
+    server.join().unwrap();
+    assert_eq!(handshake.message, "Server info failed: error sending request (tls)");
+
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = silent.local_addr().unwrap();
+    let stalled = failure(
+        client(reqwest::blocking::Client::builder(), Duration::from_millis(500)),
+        format!("http://{address}/v2/serverInfo"),
+    );
+    drop(silent);
+    assert_eq!(stalled.message, "Server info failed: error sending request (timeout)");
+}

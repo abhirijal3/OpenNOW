@@ -35,7 +35,8 @@ The POP side of this list is the POP controller (`protocol/docs/v2/pop-controlle
 2. Library heartbeat: session id, seat status, last-frame age, so loss of a POP is visible.
 3. Retry policy lives in the POP: bounded attempts, backoff with jitter, a cooldown between delete and create,
    region fallback. The library only reports.
-4. Keep `session.claim` out of customer flows. It exists for same-seat handover from the official client.
+4. `session.claim` is used to rescue a customer session whose POP died (Abhi, 2026-10-15, rasbari-platform
+   `docs/notes/decisions.md`, round 1), as well as for same-seat handover from the official client.
 
 ## Prior-user exposure
 

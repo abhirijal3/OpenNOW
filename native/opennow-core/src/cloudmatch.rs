@@ -38,6 +38,17 @@ struct ActiveSession {
 struct UnknownCreate {
     owner: (String, String),
     app_id: i64,
+    /// The CloudMatch origin the create was POSTed to. Discovery must search it before the
+    /// absence of the seat counts (a free-tier queue zone may not be in serverInfo's list).
+    allocation_base: Url,
+}
+
+/// A seat whose cleanup DELETE failed, seen again by a discovery run with its original account.
+/// Only then may `stop` retry its cleanup: the GET and DELETE go to the place discovery found it.
+struct VerifiedCleanup {
+    owner: (String, String),
+    info: Value,
+    client: Client,
 }
 
 struct SessionConflict {
@@ -70,6 +81,7 @@ pub struct CloudMatchService {
     cleanup_path: Option<PathBuf>,
     retained_cleanup: Mutex<Option<Value>>,
     unknown_create: Mutex<Option<UnknownCreate>>,
+    verified_cleanup: Mutex<Option<VerifiedCleanup>>,
     #[cfg(test)]
     test_control_base: Option<Url>,
 }
@@ -132,6 +144,7 @@ impl CloudMatchService {
             cleanup_path: None,
             retained_cleanup: Mutex::new(None),
             unknown_create: Mutex::new(None),
+            verified_cleanup: Mutex::new(None),
             #[cfg(test)]
             test_control_base: None,
         }
@@ -290,14 +303,14 @@ impl CloudMatchService {
                 return Err(network("Session creation failed", error));
             }
             Err(_) => {
-                self.mark_unknown_create(auth, &app_id);
+                self.mark_unknown_create(auth, &app_id, &base);
                 return Err(create_outcome_unknown());
             }
         };
         let status = response.status();
         let payload = response.json::<Value>();
         if status.is_success() && payload.is_err() {
-            self.mark_unknown_create(auth, &app_id);
+            self.mark_unknown_create(auth, &app_id, &base);
             return Err(create_outcome_unknown());
         }
         if let Ok(payload) = &payload
@@ -316,7 +329,7 @@ impl CloudMatchService {
         let mut info = match session_info(&payload, &base, &zone, &app_id, device_id) {
             Ok(info) => info,
             Err(error) => {
-                self.mark_unknown_create(auth, &app_id);
+                self.mark_unknown_create(auth, &app_id, &base);
                 return Err(if error.code == "upstream_error" { create_outcome_unknown() } else { error });
             }
         };
@@ -371,23 +384,49 @@ impl CloudMatchService {
         Ok(json!({"session":info}))
     }
 
-    fn mark_unknown_create(&self, auth: &AuthSession, app_id: &str) {
+    fn mark_unknown_create(&self, auth: &AuthSession, app_id: &str, base: &Url) {
         *self
             .unknown_create
             .lock()
             .expect("CloudMatch unknown-create state poisoned") = Some(UnknownCreate {
             owner: (auth.provider.idp_id.clone(), auth.user.user_id.clone()),
             app_id: app_id.parse().unwrap_or_default(),
+            allocation_base: base.clone(),
         });
     }
 
-    fn settle_unknown_create_by_discovery(&self, auth: &AuthSession, sessions: &[Value]) {
+    fn unknown_create_base(&self, auth: &AuthSession) -> Option<Url> {
+        self.unknown_create
+            .lock()
+            .expect("CloudMatch unknown-create state poisoned")
+            .as_ref()
+            .filter(|marker| marker.owner == (auth.provider.idp_id.clone(), auth.user.user_id.clone()))
+            .map(|marker| marker.allocation_base.clone())
+    }
+
+    /// Clears the unknown-create block only when discovery proves the seat is absent: every
+    /// region answered (`complete`), the region the create was sent to was among them, and no
+    /// seat for the same app was found. Before, any discovery that found some seat counted, so
+    /// a timed-out region could hide the unknown seat and allow a second one.
+    /// Ported from upstream 5376267e and c990539e.
+    fn settle_unknown_create_by_discovery(
+        &self,
+        auth: &AuthSession,
+        sessions: &[Value],
+        complete: bool,
+        searched: &[Url],
+    ) {
         let mut unknown = self
             .unknown_create
             .lock()
             .expect("CloudMatch unknown-create state poisoned");
         if unknown.as_ref().is_some_and(|marker| {
             marker.owner == (auth.provider.idp_id.clone(), auth.user.user_id.clone())
+                && complete
+                && searched.iter().any(|base| {
+                    base.origin().ascii_serialization()
+                        == marker.allocation_base.origin().ascii_serialization()
+                })
                 && !sessions
                     .iter()
                     .any(|session| value_i64(&session["appId"]) == Some(marker.app_id))
@@ -581,6 +620,7 @@ impl CloudMatchService {
             }
             Err(error) => return Err(error),
         };
+        ensure_polled_seat(&payload, &session_id)?;
         if let Some(text) = session_status_text(&payload) {
             crate::rlog::rlog!(Info, "nvidia_session_status", "{text}");
         }
@@ -638,11 +678,7 @@ impl CloudMatchService {
             .as_ref()
             .is_some_and(|record| record["sessionId"] == session_id)
         {
-            return Err(ServiceError {
-                code: "session_cleanup_pending",
-                message: "The pending session cannot be safely verified after restart. Cleanup remains pending."
-                    .to_owned(),
-            });
+            return self.retry_cleanup(&session_id, auth, device_id);
         }
         let client = current
             .as_ref()
@@ -700,6 +736,63 @@ impl CloudMatchService {
         )
     }
 
+    /// Retries the cleanup of a seat whose DELETE failed, only after `remote_sessions` found it
+    /// again with the same account. A GET on that exact seat comes first: a 404 means it is gone
+    /// and the record clears; a reply naming the seat lets the DELETE go to where it lives.
+    /// Without a fresh discovery the stop is still refused, so the POP knows to list sessions.
+    fn retry_cleanup(
+        &self,
+        session_id: &str,
+        auth: &AuthSession,
+        device_id: &str,
+    ) -> Result<Value, ServiceError> {
+        let owner = (auth.provider.idp_id.clone(), auth.user.user_id.clone());
+        let (info, client) = self
+            .verified_cleanup
+            .lock()
+            .expect("CloudMatch cleanup verification poisoned")
+            .as_ref()
+            .filter(|verified| verified.owner == owner && verified.info["sessionId"] == session_id)
+            .map(|verified| (verified.info.clone(), verified.client.clone()))
+            .ok_or_else(|| ServiceError {
+                code: "session_cleanup_pending",
+                message: "List sessions with the seat's original account before retrying its cleanup."
+                    .to_owned(),
+            })?;
+        let zone_base =
+            trusted_cloudmatch_base(info["streamingBaseUrl"].as_str().unwrap_or_default())?;
+        let mut base = claim_lookup_base(Some(&info), &zone_base);
+        let headers = cloudmatch_headers(session_token(auth), device_id)?;
+        let payload = self
+            .get_session(&client, &base, session_id, &headers)
+            .or_else(|error| {
+                if base == zone_base
+                    || matches!(error.code, "authentication_required" | "http_unauthorized" | "session_not_found")
+                {
+                    return Err(error);
+                }
+                base = zone_base.clone();
+                self.get_session(&client, &zone_base, session_id, &headers)
+            });
+        let payload = match payload {
+            Err(error) if error.code == "session_not_found" => {
+                crate::rlog::rlog!(Info, "allocation_cleanup_absent", "session={session_id} next=clear_record");
+                return Ok(self.complete_stop(session_id));
+            }
+            result => result?,
+        };
+        ensure_polled_seat(&payload, session_id)?;
+        let info = session_info(&payload, &base, "", "", device_id)?;
+        let base = trusted_cloudmatch_base(info["streamingBaseUrl"].as_str().unwrap_or_default())?;
+        let url = base
+            .join(&format!("v2/session/{session_id}"))
+            .map_err(|_| invalid("Invalid CloudMatch stop URL"))?;
+        #[cfg(test)]
+        let url = self.fixture_url(url);
+        crate::rlog::rlog!(Info, "allocation_cleanup_retry", "session={session_id}");
+        self.stop_at(session_id, &client, url, headers)
+    }
+
     fn stop_at(
         &self,
         session_id: &str,
@@ -713,6 +806,12 @@ impl CloudMatchService {
             .send()
             .map_err(|error| network("Session stop failed", error))?;
         validate_delete_response("Session stop failed", response)?;
+        Ok(self.complete_stop(session_id))
+    }
+
+    /// Forgets a seat that is known to be gone: active, fresh, discovered, conflict, the
+    /// unknown-create block for its app and the retained cleanup record.
+    fn complete_stop(&self, session_id: &str) -> Value {
         self.settle_unknown_create_by_stop(session_id);
         self.clear_active(session_id);
         self.clear_cleanup(session_id);
@@ -741,7 +840,11 @@ impl CloudMatchService {
                 .sessions
                 .retain(|session| session["sessionId"] != session_id);
         }
-        Ok(json!({"session":self.active()["session"],"stopped":true,"sessionId":session_id}))
+        *self
+            .verified_cleanup
+            .lock()
+            .expect("CloudMatch cleanup verification poisoned") = None;
+        json!({"session":self.active()["session"],"stopped":true,"sessionId":session_id})
     }
 
     pub fn active(&self) -> Value {
@@ -873,6 +976,11 @@ impl CloudMatchService {
             recovery_region.map_or_else(|| requested_streaming_base(params, settings, auth), Ok)?;
         let headers = cloudmatch_headers(session_token(auth), device_id)?;
         let mut bases = vec![requested.clone()];
+        if let Some(base) = self.unknown_create_base(auth)
+            && base.origin() != requested.origin()
+        {
+            bases.push(base);
+        }
         let server_info_url = requested
             .join("v2/serverInfo")
             .map_err(|_| invalid("Invalid server-info URL"))?;
@@ -913,7 +1021,8 @@ impl CloudMatchService {
         }
         let incomplete = server_info.is_err() || bases.len() > MAX_DISCOVERY_REGIONS;
         bases.truncate(MAX_DISCOVERY_REGIONS);
-        let mut sessions = discover_sessions(&bases, deadline, incomplete, |base, timeout| {
+        let (mut sessions, complete) =
+            discover_sessions_with_status(&bases, deadline, incomplete, |base, timeout| {
             let url = base
                 .join("v2/session")
                 .map_err(|_| invalid("Invalid active-session URL"))?;
@@ -930,11 +1039,16 @@ impl CloudMatchService {
             let sessions = payload["sessions"]
                 .as_array()
                 .ok_or_else(|| upstream("Invalid active-session response"))?;
-            Ok(sessions
+            sessions
                 .iter()
-                .filter_map(|session| remote_session_info(session, base))
-                .collect())
+                .filter(|session| value_i64(&session["status"]) != Some(7))
+                .map(|session| {
+                    remote_session_info(session, base)
+                        .ok_or_else(|| upstream("Invalid active-session entry"))
+                })
+                .collect()
         })?;
+        self.verify_pending_cleanup(auth, &client, &sessions, complete);
         if let Some(pending) = self.pending_cleanup(auth)
             && !sessions
                 .iter()
@@ -942,9 +1056,53 @@ impl CloudMatchService {
         {
             sessions.push(pending);
         }
-        self.settle_unknown_create_by_discovery(auth, &sessions);
+        self.settle_unknown_create_by_discovery(auth, &sessions, complete, &bases);
         self.store_discovered(&sessions);
         Ok(json!({"sessions":sessions}))
+    }
+
+    /// After one failed cleanup DELETE, `admit_create` refuses every create until the seat is
+    /// gone, and nothing used to retry, so one 503 wedged the core for good. Now a discovery run
+    /// with the seat's own account settles it: a seat it finds is marked for `stop` to retry, and
+    /// a complete search that does not find it means CloudMatch already ended it, so the record
+    /// is cleared. Ported from upstream 5376267e.
+    fn verify_pending_cleanup(
+        &self,
+        auth: &AuthSession,
+        client: &Client,
+        sessions: &[Value],
+        complete: bool,
+    ) {
+        let owner = (auth.provider.idp_id.clone(), auth.user.user_id.clone());
+        let pending = self
+            .retained_cleanup
+            .lock()
+            .expect("CloudMatch cleanup state poisoned")
+            .clone();
+        *self
+            .verified_cleanup
+            .lock()
+            .expect("CloudMatch cleanup verification poisoned") = None;
+        let Some(record) = pending.filter(|record| record["owner"] == json!(owner)) else {
+            return;
+        };
+        let Some(id) = record["sessionId"].as_str().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        if let Some(info) = sessions.iter().find(|info| info["sessionId"] == id) {
+            crate::rlog::rlog!(Info, "allocation_cleanup_rediscovered", "session={id} next=stop_retries_cleanup");
+            *self
+                .verified_cleanup
+                .lock()
+                .expect("CloudMatch cleanup verification poisoned") = Some(VerifiedCleanup {
+                owner,
+                info: info.clone(),
+                client: client.clone(),
+            });
+        } else if complete {
+            crate::rlog::rlog!(Info, "allocation_cleanup_absent", "session={id} next=clear_record");
+            self.complete_stop(id);
+        }
     }
 
     fn store_discovered(&self, sessions: &[Value]) {
@@ -967,9 +1125,7 @@ impl CloudMatchService {
         auth: &AuthSession,
         device_id: &str,
     ) -> Result<Value, ServiceError> {
-        self.attach(params, settings, auth, device_id, AttachMode::Claim, || {
-            Ok(())
-        })
+        self.attach(params, settings, auth, device_id, AttachMode::Claim, crate::requests::check)
     }
 
     pub(crate) fn reconcile(
@@ -1072,6 +1228,7 @@ impl CloudMatchService {
             return Ok(json!({"session":info}));
         }
         let resumed = session_requires_resume(initial_status)?;
+        let mut layout_applied = false;
         if resumed {
             let mut url = control_base
                 .join(&format!("v2/session/{session_id}"))
@@ -1086,8 +1243,13 @@ impl CloudMatchService {
                 .json(&body)
                 .send()
                 .map_err(|error| network("Session claim failed", error))?;
-            let _ = read_cloudmatch_response("Session claim failed", response, true)?;
-            crate::rlog::rlog!(Info, "session_claim_completed", "next=await_ready_status");
+            let reply = read_cloudmatch_response("Session claim failed", response, true)?;
+            layout_applied = !is_session_not_paused(&reply);
+            crate::rlog::rlog!(
+                Info,
+                "session_claim_completed",
+                "layout_applied={layout_applied} next=await_ready_status"
+            );
         }
 
         let zone = zone_base.host_str().unwrap_or_default();
@@ -1095,11 +1257,16 @@ impl CloudMatchService {
         // Qt schedules cancellable session.poll requests until the fresh GET
         // reports status 2/3 with native endpoints. No long blocking RPC loop.
         let mut info = session_info(&initial_payload, &control_base, zone, &app_id, device_id)?;
-        if resumed {
+        // A SESSION_NOT_PAUSED reply means the seat kept running and did not take the new
+        // keyboard layout, so report the layout only when RESUME was accepted (upstream 212c0622).
+        if layout_applied {
             info["keyboardLayout"] = json!(crate::language::session_keyboard_layout(settings));
         }
         info["resumePending"] = json!(true);
         info["phase"] = json!("resuming");
+        // A claim cancelled during the RESUME PUT must not install the seat: the next create
+        // would then fail with session_update_busy (upstream 5376267e).
+        check()?;
         self.store_active(&mut info, &control_base, zone, &app_id, client)?;
         Ok(json!({"session":info}))
     }
@@ -1954,6 +2121,15 @@ fn insert_header(
     Ok(())
 }
 
+/// CloudMatch answers a RESUME of a seat that is still running with status 34 or
+/// `SESSION_NOT_PAUSED`. The claim goes on, but nothing in the request was applied.
+fn is_session_not_paused(payload: &Value) -> bool {
+    value_i64(&payload["requestStatus"]["statusCode"]) == Some(34)
+        || payload["requestStatus"]["statusDescription"]
+            .as_str()
+            .is_some_and(|description| description.contains("SESSION_NOT_PAUSED"))
+}
+
 fn read_cloudmatch_response(
     context: &str,
     response: Response,
@@ -1973,12 +2149,7 @@ fn validate_cloudmatch_response(
     if allow_not_paused
         && status != reqwest::StatusCode::UNAUTHORIZED
         && status != reqwest::StatusCode::FORBIDDEN
-        && payload.as_ref().is_ok_and(|payload| {
-            value_i64(&payload["requestStatus"]["statusCode"]) == Some(34)
-                || payload["requestStatus"]["statusDescription"]
-                    .as_str()
-                    .is_some_and(|description| description.contains("SESSION_NOT_PAUSED"))
-        })
+        && payload.as_ref().is_ok_and(is_session_not_paused)
     {
         return payload.map_err(|error| network("CloudMatch returned invalid JSON", error));
     }
@@ -1994,14 +2165,9 @@ fn validate_cloudmatch_response(
         let description = payload["requestStatus"]["statusDescription"]
             .as_str()
             .unwrap_or("CloudMatch rejected the request");
-        let code = value_i64(&payload["requestStatus"]["unifiedErrorCode"])
-            .or_else(|| value_i64(&payload["session"]["errorCode"]));
         return Err(ServiceError {
             code: if is_capacity_unavailable(&payload) { "session_capacity_unavailable" } else { "session_error" },
-            message: code.map_or_else(
-                || description.to_owned(),
-                |code| format!("{description} ({code})"),
-            ),
+            message: with_gfn_error_code(description.to_owned(), &payload),
         });
     }
     Ok(payload)
@@ -2017,13 +2183,65 @@ fn is_session_conflict(payload: &Value) -> bool {
             &payload["session"]["errorCode"],
         ]
         .iter()
-        .any(|code| {
-            value_i64(code) == Some(0x4AF1201E)
-                || code.as_str().is_some_and(|code| {
-                    code.trim_start_matches("0x")
-                        .eq_ignore_ascii_case("4AF1201E")
-                })
-        })
+        .any(|code| gfn_error_code(code) == Some(0x4AF1201E))
+}
+
+/// Reads a GFN error code in every form CloudMatch sends it: a number (unsigned, or the same
+/// 32 bits as a negative signed number), a decimal string, or a hex string with or without `0x`.
+/// For example `-1969881088`, `2325086208`, `"8A960000"` and `"0x8a960000"` all read as
+/// 0x8A960000. Zero and anything that does not fit in 32 bits is no code. From upstream OpenNOW
+/// d153f0fb; see `docs/upstream-sync-2026-12-09.md`.
+/// A poll reply must name the seat that was polled. Without this, a reply naming another seat
+/// (a proxy mixing responses, or a CloudMatch fault) replaced the active seat, so the POP would
+/// stream, stop or claim the wrong one. `claim` already checked this. Ported from upstream 5376267e.
+fn ensure_polled_seat(payload: &Value, session_id: &str) -> Result<(), ServiceError> {
+    if payload["session"]["sessionId"] != session_id {
+        crate::rlog::rlog!(
+            Warn,
+            "session_poll_mismatch",
+            "polled={session_id} returned={}",
+            payload["session"]["sessionId"]
+        );
+        return Err(upstream("CloudMatch returned a different session ID"));
+    }
+    Ok(())
+}
+
+fn gfn_error_code(value: &Value) -> Option<u32> {
+    let code = match value {
+        Value::Number(number) => number
+            .as_u64()
+            .and_then(|code| u32::try_from(code).ok())
+            .or_else(|| {
+                number
+                    .as_i64()
+                    .and_then(|code| i32::try_from(code).ok())
+                    .map(|code| code as u32)
+            }),
+        Value::String(text) => {
+            let text = text.trim();
+            match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+                Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                None if text.starts_with('-') => text.parse::<i32>().ok().map(|code| code as u32),
+                None if text.bytes().all(|byte| byte.is_ascii_digit()) => text.parse().ok(),
+                None => u32::from_str_radix(text, 16).ok(),
+            }
+        }
+        _ => None,
+    }?;
+    (code != 0).then_some(code)
+}
+
+/// Appends CloudMatch's unified error code (or the session's error code) to a message in
+/// fixed-width hex, so `STORAGE` with code -1024716763 reads `STORAGE (Error code: 0xC2EC1025)`
+/// and can be searched for the same way in every log.
+fn with_gfn_error_code(message: String, payload: &Value) -> String {
+    match gfn_error_code(&payload["requestStatus"]["unifiedErrorCode"])
+        .or_else(|| gfn_error_code(&payload["session"]["errorCode"]))
+    {
+        Some(code) => format!("{message} (Error code: 0x{code:08X})"),
+        None => message,
+    }
 }
 
 fn response_error(context: &str, response: Response) -> ServiceError {
@@ -2047,10 +2265,16 @@ fn cloudmatch_http_error(
         } else {
             "upstream_error"
         },
-        message: detail.map_or_else(
-            || format!("{context} ({status})"),
-            |detail| format!("{context} ({status}): {detail}"),
-        ),
+        message: {
+            let message = detail.map_or_else(
+                || format!("{context} ({status})"),
+                |detail| format!("{context} ({status}): {detail}"),
+            );
+            match payload {
+                Some(payload) => with_gfn_error_code(message, payload),
+                None => message,
+            }
+        },
     }
 }
 
@@ -2180,12 +2404,24 @@ fn unix_seconds() -> i64 {
         .as_secs() as i64
 }
 
+#[cfg(test)]
 fn discover_sessions(
+    bases: &[Url],
+    deadline: Instant,
+    incomplete: bool,
+    fetch: impl Fn(&Url, Duration) -> Result<Vec<Value>, ServiceError> + Sync,
+) -> Result<Vec<Value>, ServiceError> {
+    discover_sessions_with_status(bases, deadline, incomplete, fetch).map(|(sessions, _)| sessions)
+}
+
+/// Searches every region and says whether the search was complete: every region answered and
+/// none was cut by the region cap. Absence of a seat only counts after a complete search.
+fn discover_sessions_with_status(
     bases: &[Url],
     deadline: Instant,
     mut incomplete: bool,
     fetch: impl Fn(&Url, Duration) -> Result<Vec<Value>, ServiceError> + Sync,
-) -> Result<Vec<Value>, ServiceError> {
+) -> Result<(Vec<Value>, bool), ServiceError> {
     let fetch = &fetch;
     let cancellation = crate::requests::current();
     let mut results = thread::scope(|scope| {
@@ -2242,7 +2478,7 @@ fn discover_sessions(
     if sessions.is_empty() && (incomplete || bases.is_empty()) {
         return Err(discovery_failed());
     }
-    Ok(sessions)
+    Ok((sessions, !incomplete && !bases.is_empty()))
 }
 
 fn discovery_failed() -> ServiceError {
@@ -2311,16 +2547,20 @@ fn normalize_ice_servers(session: &Value) -> Vec<Value> {
     servers
 }
 
+/// The seat's place in GFN's queue: the first positive value, preferring `seatSetupInfo`. A poll can
+/// carry both a top-level position (96) and the seat setup one (13); taking the top-level one first
+/// made the reported position jump between the two. A zero in an earlier field no longer hides a
+/// real position in a later one. From upstream OpenNOW 987ab3da; see `docs/upstream-sync-2026-12-09.md`.
 fn queue_position(session: &Value) -> Option<i64> {
     [
-        &session["queuePosition"],
         &session["seatSetupInfo"]["queuePosition"],
+        &session["queuePosition"],
         &session["sessionProgress"]["queuePosition"],
         &session["progressInfo"]["queuePosition"],
     ]
     .into_iter()
-    .find_map(value_i64)
-    .filter(|value| *value > 0)
+    .filter_map(value_i64)
+    .find(|value| *value > 0)
 }
 
 fn first_string(value: &Value) -> Option<String> {
@@ -2780,13 +3020,7 @@ fn is_capacity_unavailable(payload: &Value) -> bool {
             &payload["session"]["errorCode"],
         ]
         .iter()
-        .any(|code| {
-            value_i64(code) == Some(0x8A960000)
-                || code.as_str().is_some_and(|code| {
-                    code.trim_start_matches("0x")
-                        .eq_ignore_ascii_case("8A960000")
-                })
-        })
+        .any(|code| gfn_error_code(code) == Some(0x8A960000))
 }
 
 fn allocation_in_progress() -> ServiceError {
@@ -2969,21 +3203,54 @@ mod tests {
             let blocked = service.admit_create().err().unwrap();
             assert_eq!(blocked.code, "session_create_outcome_unknown");
 
-            service.settle_unknown_create_by_discovery(&conflict_auth(), &[json!({"appId":123})]);
+            let searched = [base.clone()];
+            service.settle_unknown_create_by_discovery(&conflict_auth(), &[json!({"appId":123})], true, &searched);
             assert!(service.admit_create().is_err());
             let mut other = conflict_auth();
             other.user.user_id = "someone-else".to_owned();
-            service.settle_unknown_create_by_discovery(&other, &[]);
+            service.settle_unknown_create_by_discovery(&other, &[], true, &searched);
             assert!(service.admit_create().is_err());
-            service.settle_unknown_create_by_discovery(&conflict_auth(), &[json!({"appId":456})]);
+            service.settle_unknown_create_by_discovery(&conflict_auth(), &[json!({"appId":456})], true, &searched);
             assert!(service.admit_create().is_ok());
         }
     }
 
     #[test]
+    fn an_unknown_create_stays_blocked_until_a_complete_search_covers_its_region() {
+        let service = CloudMatchService::new(Client::new());
+        let created_in = trusted_cloudmatch_base("https://np-ams-06.cloudmatchbeta.nvidiagrid.net").unwrap();
+        let elsewhere = trusted_cloudmatch_base(DEFAULT_STREAMING_BASE).unwrap();
+        service.mark_unknown_create(&conflict_auth(), "123", &created_in);
+        let unrelated = [json!({"sessionId":"other","appId":456})];
+        service.settle_unknown_create_by_discovery(&conflict_auth(), &unrelated, false, &[created_in.clone(), elsewhere.clone()]);
+        assert_eq!(service.admit_create().err().unwrap().code, "session_create_outcome_unknown", "a region timed out");
+        service.settle_unknown_create_by_discovery(&conflict_auth(), &unrelated, true, &[elsewhere]);
+        assert_eq!(service.admit_create().err().unwrap().code, "session_create_outcome_unknown", "the create's region was not searched");
+        service.settle_unknown_create_by_discovery(&conflict_auth(), &unrelated, true, &[created_in]);
+        assert!(service.admit_create().is_ok());
+    }
+
+    #[test]
+    fn a_malformed_session_entry_makes_discovery_incomplete() {
+        let bases = [trusted_cloudmatch_base(DEFAULT_STREAMING_BASE).unwrap()];
+        let (sessions, complete) =
+            discover_sessions_with_status(&bases, Instant::now() + DISCOVERY_TIMEOUT, false, |_, _| {
+                Ok(vec![json!({"sessionId":"seat"})])
+            })
+            .unwrap();
+        assert!(complete);
+        assert_eq!(sessions.len(), 1);
+        let error = discover_sessions_with_status(&bases, Instant::now() + DISCOVERY_TIMEOUT, false, |_, _| {
+            Err(upstream("Invalid active-session entry"))
+        })
+        .unwrap_err();
+        assert_eq!(error.code, "session_discovery_failed");
+    }
+
+    #[test]
     fn stopping_the_seat_found_after_an_unknown_create_reopens_creation() {
         let service = CloudMatchService::new(Client::new());
-        service.mark_unknown_create(&conflict_auth(), "123");
+        service.mark_unknown_create(&conflict_auth(), "123", &trusted_cloudmatch_base(DEFAULT_STREAMING_BASE).unwrap());
         service.store_discovered(&[json!({"sessionId":"other","appId":456}), json!({"sessionId":"found","appId":123})]);
         service.settle_unknown_create_by_stop("other");
         assert!(service.admit_create().is_err());
@@ -3025,6 +3292,80 @@ mod tests {
         );
         let ok_status = validate_cloudmatch_response("Session creation failed", reqwest::StatusCode::OK, Ok(json!({"requestStatus":{"statusCode":4,"statusDescription":"x 8A960000"}})), false);
         assert_eq!(ok_status.unwrap_err().code, "session_capacity_unavailable");
+    }
+
+    #[test]
+    fn capacity_exhaustion_is_named_when_cloudmatch_sends_the_code_as_a_signed_number() {
+        for code in [json!(-1969881088_i64), json!("-1969881088"), json!(2325086208_u64), json!("8A960000")] {
+            let payload = json!({"requestStatus":{"statusCode":4,"unifiedErrorCode":code}});
+            assert!(is_capacity_unavailable(&payload), "{code}");
+            let error = validate_cloudmatch_response("create", reqwest::StatusCode::OK, Ok(payload), false).unwrap_err();
+            assert_eq!(error.code, "session_capacity_unavailable", "{code}");
+            assert!(error.message.ends_with("(Error code: 0x8A960000)"), "{}", error.message);
+        }
+        let conflict = json!({"requestStatus":{"statusCode":3},"session":{"errorCode":1257316382_i64}});
+        assert!(is_session_conflict(&conflict));
+        assert!(is_session_conflict(&json!({"session":{"errorCode":"0X4af1201e"}})));
+    }
+
+    #[test]
+    fn queue_position_prefers_seat_setup_info_and_skips_empty_containers() {
+        assert_eq!(queue_position(&json!({"queuePosition":96,"seatSetupInfo":{"queuePosition":13}})), Some(13));
+        assert_eq!(
+            queue_position(&json!({"queuePosition":0,"seatSetupInfo":{"queuePosition":0},
+                "sessionProgress":{"queuePosition":7}})),
+            Some(7)
+        );
+        assert_eq!(queue_position(&json!({"seatSetupInfo":{"queuePosition":0}})), None);
+        assert_eq!(queue_position(&json!({"queuePosition":"5"})), Some(5));
+    }
+
+    #[test]
+    fn gfn_error_codes_parse_every_upstream_representation() {
+        for (value, code) in [
+            (json!(0x4AF1201E_i64), Some(0x4AF1201E)),
+            (json!(-1024716763), Some(0xC2EC1025)),
+            (json!(3270250533_u64), Some(0xC2EC1025)),
+            (json!("4AF1201E"), Some(0x4AF1201E)),
+            (json!("0x4af1201e"), Some(0x4AF1201E)),
+            (json!(" 0XC0F52159 "), Some(0xC0F52159)),
+            (json!("3237290329"), Some(0xC0F52159)),
+            (json!("-1024716763"), Some(0xC2EC1025)),
+            (json!("-3000000000"), None),
+            (json!(0), None),
+            (json!("0x"), None),
+            (json!("0x1FFFFFFFF"), None),
+            (json!(0x1_0000_0000_u64), None),
+            (json!("not a code"), None),
+            (Value::Null, None),
+        ] {
+            assert_eq!(gfn_error_code(&value), code, "{value}");
+        }
+    }
+
+    #[test]
+    fn cloudmatch_errors_show_the_unified_code_in_hex() {
+        let rejected = |payload: Value| {
+            validate_cloudmatch_response("create", reqwest::StatusCode::OK, Ok(payload), false)
+                .unwrap_err()
+        };
+        let error = rejected(json!({"requestStatus":{"statusCode":89,"statusDescription":"STORAGE",
+            "unifiedErrorCode":"C0F52159"},"session":{"errorCode":7}}));
+        assert_eq!(
+            (error.code, error.message.as_str()),
+            ("session_error", "STORAGE (Error code: 0xC0F52159)")
+        );
+        let error = rejected(json!({"requestStatus":{"statusCode":3},"session":{"errorCode":-1024716763}}));
+        assert_eq!(error.message, "CloudMatch rejected the request (Error code: 0xC2EC1025)");
+        let error = rejected(json!({"requestStatus":{"statusCode":3,"statusDescription":"NO_CODE"}}));
+        assert_eq!(error.message, "NO_CODE");
+        let error = cloudmatch_http_error(
+            "CloudMatch create",
+            reqwest::StatusCode::BAD_GATEWAY,
+            Some(&json!({"requestStatus":{"statusDescription":"SERVER","unifiedErrorCode":3237290244_u64}})),
+        );
+        assert_eq!(error.code, "upstream_error");
+        assert!(error.message.ends_with("SERVER (Error code: 0xC0F52104)"), "{}", error.message);
     }
 
     #[test]
@@ -3193,7 +3534,7 @@ mod tests {
                     &json!({}),
                     &conflict_auth(),
                     "device",
-                    || { Ok((timed_client, unavailable_base)) }
+                    || { Ok((timed_client, unavailable_base.clone())) }
                 )
                 .unwrap_err()
                 .code,
@@ -3201,7 +3542,7 @@ mod tests {
         );
         assert!(service.allocation_admission.try_lock().is_ok());
         assert!(service.fresh.lock().unwrap().is_none());
-        service.settle_unknown_create_by_discovery(&conflict_auth(), &[]);
+        service.settle_unknown_create_by_discovery(&conflict_auth(), &[], true, &[unavailable_base]);
         assert!(
             service
                 .create_at(
@@ -3236,7 +3577,7 @@ mod tests {
             );
             assert!(service.allocation_admission.try_lock().is_ok());
             assert!(service.fresh.lock().unwrap().is_none());
-            service.settle_unknown_create_by_discovery(&conflict_auth(), &[]);
+            service.settle_unknown_create_by_discovery(&conflict_auth(), &[], true, &[base.clone()]);
         }
         let result = service
             .create_at(
@@ -3444,6 +3785,105 @@ mod tests {
                 "CONNECT 203.0.113.20:443 HTTP/1.1",
             ]
         );
+    }
+
+    fn wedged_cleanup_service(path: &std::path::Path, base: Url) -> CloudMatchService {
+        let record = json!({"sessionId":"fresh-seat","appId":123,"status":1,
+            "streamingBaseUrl":trusted_cloudmatch_base(DEFAULT_STREAMING_BASE).unwrap().origin().ascii_serialization(),
+            "cleanupPending":true,"cleanupErrorCode":"upstream_error","owner":["provider","test-user"]});
+        std::fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
+        let mut service = CloudMatchService::with_cleanup_path(Client::new(), path.to_owned());
+        service.set_test_control_base(base);
+        service
+    }
+
+    fn stop_seat(service: &CloudMatchService) -> Result<Value, ServiceError> {
+        service.stop(&json!({"sessionId":"fresh-seat"}), &json!({}), &conflict_auth(), "device")
+    }
+
+    #[test]
+    fn a_failed_cleanup_is_retried_after_discovery_finds_the_seat_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("pending-session-cleanup.json");
+        let seat = json!({"sessionId":"fresh-seat","status":1,"sessionRequestData":{"appId":123}});
+        let (base, server) = session_server(
+            vec![
+                (200, json!({"requestStatus":{"statusCode":1},"metaData":[]})),
+                (200, json!({"requestStatus":{"statusCode":1},"sessions":[seat]})),
+                (200, json!({"requestStatus":{"statusCode":1},"session":{"sessionId":"fresh-seat","status":1}})),
+                (204, json!({})),
+            ],
+            |_| {},
+        );
+        let service = wedged_cleanup_service(&path, base);
+        assert_eq!(service.admit_create().err().unwrap().code, "session_cleanup_pending");
+        assert_eq!(stop_seat(&service).unwrap_err().code, "session_cleanup_pending", "no discovery yet");
+
+        let listed = service.remote_sessions(&json!({}), &json!({}), &conflict_auth(), "device").unwrap();
+        assert_eq!(listed["sessions"][0]["sessionId"], "fresh-seat");
+        let stopped = stop_seat(&service).unwrap();
+        assert_eq!(stopped["stopped"], true);
+        assert!(service.admit_create().is_ok(), "creation reopens once the seat is deleted");
+        assert!(!path.exists());
+        let received = server.join().unwrap();
+        assert!(received[2].starts_with("GET /v2/session/fresh-seat "), "{received:?}");
+        assert!(received[3].starts_with("DELETE /v2/session/fresh-seat "), "{received:?}");
+    }
+
+    #[test]
+    fn a_failed_cleanup_clears_only_when_a_complete_discovery_no_longer_finds_the_seat() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("pending-session-cleanup.json");
+        let other = json!({"sessionId":"other-seat","status":2,"sessionRequestData":{"appId":456}});
+        let (base, server) = session_server(
+            vec![
+                (503, json!({})),
+                (200, json!({"requestStatus":{"statusCode":1},"sessions":[other.clone()]})),
+                (200, json!({"requestStatus":{"statusCode":1},"metaData":[]})),
+                (200, json!({"requestStatus":{"statusCode":1},"sessions":[other]})),
+            ],
+            |_| {},
+        );
+        let service = wedged_cleanup_service(&path, base);
+        service.remote_sessions(&json!({}), &json!({}), &conflict_auth(), "device").unwrap();
+        assert_eq!(
+            service.admit_create().err().unwrap().code,
+            "session_cleanup_pending",
+            "serverInfo failed, so other regions were not searched"
+        );
+        assert!(path.exists());
+        service.remote_sessions(&json!({}), &json!({}), &conflict_auth(), "device").unwrap();
+        assert!(service.admit_create().is_ok());
+        assert!(!path.exists());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_failed_cleanup_found_again_is_cleared_when_its_seat_is_already_gone() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("pending-session-cleanup.json");
+        let seat = json!({"sessionId":"fresh-seat","status":1,"sessionRequestData":{"appId":123}});
+        let (base, server) = session_server(
+            vec![
+                (200, json!({"requestStatus":{"statusCode":1},"metaData":[]})),
+                (200, json!({"requestStatus":{"statusCode":1},"sessions":[seat]})),
+                (404, json!({})),
+            ],
+            |_| {},
+        );
+        let service = wedged_cleanup_service(&path, base);
+        let mut other = conflict_auth();
+        other.user.user_id = "someone-else".to_owned();
+        service.remote_sessions(&json!({}), &json!({}), &conflict_auth(), "device").unwrap();
+        assert_eq!(
+            service.stop(&json!({"sessionId":"fresh-seat"}), &json!({}), &other, "device").unwrap_err().code,
+            "session_cleanup_pending",
+            "another account cannot retry this cleanup"
+        );
+        assert_eq!(stop_seat(&service).unwrap()["stopped"], true);
+        assert!(service.admit_create().is_ok());
+        assert!(!path.exists());
+        assert_eq!(server.join().unwrap().len(), 3);
     }
 
     #[test]
@@ -4246,7 +4686,21 @@ mod tests {
     }
 
     #[test]
-    fn resume_claims_paused_and_live_seats_but_only_polls_transitions() {
+    fn a_poll_reply_for_another_seat_is_refused() {
+        let polled = json!({"session":{"sessionId":"seat-a","status":2}});
+        assert!(ensure_polled_seat(&polled, "seat-a").is_ok());
+        for reply in [
+            json!({"session":{"sessionId":"seat-b","status":7}}),
+            json!({"session":{"status":2}}),
+            json!({}),
+        ] {
+            let error = ensure_polled_seat(&reply, "seat-a").unwrap_err();
+            assert_eq!(error.code, "upstream_error", "{reply}");
+        }
+    }
+
+    #[test]
+        fn resume_claims_paused_and_live_seats_but_only_polls_transitions() {
         for status in [2, 3, 4, 5] {
             assert!(session_requires_resume(status).unwrap(), "status {status}");
         }
@@ -4301,6 +4755,42 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn claim_seat_b(replies: Vec<(u16, Value)>, cancel_on: Option<usize>) -> (Result<Value, ServiceError>, CloudMatchService) {
+        let requests = std::sync::Arc::new(crate::requests::Requests::default());
+        let permit = requests.admit("claim", "session.claim").unwrap();
+        let canceller = requests.clone();
+        let (base, server) = session_server(replies, move |index| {
+            if Some(index) == cancel_on {
+                canceller.cancel("claim");
+            }
+        });
+        let mut service = CloudMatchService::new(Client::new());
+        service.set_test_control_base(base);
+        let result = crate::requests::scope(permit.token.clone(), || {
+            service.claim(&json!({"sessionId":"B"}), &json!({"keyboardLayout":"de-DE"}), &conflict_auth(), "device")
+        });
+        server.join().unwrap();
+        (result, service)
+    }
+
+    #[test]
+    fn claim_reports_the_keyboard_layout_only_after_an_accepted_resume() {
+        let paused = json!({"requestStatus":{"statusCode":1},"session":{"sessionId":"B","status":2}});
+        let (accepted, _) = claim_seat_b(vec![(200, paused.clone()), (200, json!({"requestStatus":{"statusCode":1}}))], None);
+        assert_eq!(accepted.unwrap()["session"]["keyboardLayout"], "de-DE");
+        let (not_paused, _) = claim_seat_b(vec![(200, paused), (200, json!({"requestStatus":{"statusCode":34}}))], None);
+        assert!(not_paused.unwrap()["session"]["keyboardLayout"].is_null());
+    }
+
+    #[test]
+    fn a_claim_cancelled_during_resume_never_installs_the_seat() {
+        let paused = json!({"requestStatus":{"statusCode":1},"session":{"sessionId":"B","status":2}});
+        let (result, service) = claim_seat_b(vec![(200, paused), (200, json!({"requestStatus":{"statusCode":1}}))], Some(1));
+        assert_eq!(result.unwrap_err().code, "cancelled");
+        assert!(service.active()["session"].is_null());
+        assert!(service.admit_create().is_ok());
     }
 
     #[test]

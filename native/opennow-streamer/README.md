@@ -59,6 +59,40 @@ success response to the ICE library only once. Delayed duplicate replies must no
 the original completion time and turn the age of an old probe into the displayed network RTT.
 This does not cap genuine network latency or filter first replies based on their timing.
 
+A keepalive send (video NATT or ping, bundle ICE or NATT) that fails with an interrupted,
+would-block or `ENOBUFS` error skips that keepalive instead of stopping the stream; the stream
+stops only when sends keep failing for the stream's media timeout, or on any other error
+(`nvst_keepalive_send.rs`, logs `keepalive_send_deferred`, `keepalive_send_recovered`,
+`keepalive_send_exhausted`, `keepalive_send_failed`; stats lines carry `keepalive_deferred=N`).
+Ported from upstream on 2026-12-09, see `../../docs/upstream-sync-2026-12-09.md`.
+
+## Opening RTSPS
+
+`nvst_rtsp_connect.rs` opens the RTSPS WebSocket under one 5 s deadline covering DNS, the TCP connect (500 ms per address) and the TLS and WebSocket handshake, and follows up to 3 redirects. A seat that accepts TCP and then says nothing fails with `nvst-connect-timeout` after 5 s instead of hanging the start. `connect_with_retry` treats that as transient and tries 3 times. Tests are in that file and run on loopback.
+
+## Upstream fixes ported on 2026-12-09
+
+Each is explained with an example and its tests in `../../docs/upstream-sync-2026-12-09.md` (items 13 to 22).
+
+- Video frame header parsed (`parse_gfn_frame_header`): size, extension and TLVs, access-unit length from record 0x202, `MalformedFrameHeader` on a bad header, one-time `frame_header_layout_unexpected` fallback for H.26x.
+- Discrete input waits in `nvst_input_delivery.rs` (256 messages or 64 KiB) when SCTP is over budget; motion is dropped while it waits; the stream stops only when the queue fills or the channel closes.
+- NACKs tracked per packet (at most 2048); overflow asks for a keyframe.
+- Reorder and FEC gaps time out from the receive loop's timer (`poll_recovery`), not only on the next packet.
+- On the bundle path the video startup timeout and frame watchdog start at PLAY (`video_clock_started at=play`).
+- RTSP failures named: `nvst-service-unavailable` (503), `nvst-signaling-forbidden` (401, 403), `nvst-network-failed` (control socket closed or reset), `nvst-signaling-rejected` (other 4xx on upgrade).
+- An unsupported `framePacing.feedbackMode` offer is ignored and our mode announced.
+- The bundle peer is CloudMatch's usage-17 entry when present (`bundle-route` log).
+- GFN's 0x0112 also turns off the library's fallback 0x0203 reports.
+- Every bundle exit releases held HID devices and flushes for 50 ms before disconnecting.
+
+## Server features returned in ANNOUNCE
+
+ANNOUNCE hands back `video[0].videoSplitEncodeStripsPerFrame` with the value from DESCRIBE's
+signed features section, and nothing when the server did not sign one
+(`nvst_rtsp_server_features.rs`, log `rtsp_server_features`). Upstream measured 4K at 120 fps
+reaching 120 instead of about 96 with it; not yet seen on our POPs. Details in
+`../../docs/upstream-sync-2026-12-09.md`.
+
 ## Checks
 
 ```sh
