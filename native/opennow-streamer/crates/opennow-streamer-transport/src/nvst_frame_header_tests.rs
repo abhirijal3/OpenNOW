@@ -136,3 +136,20 @@ fn gs_and_legacy_av1_headers_keep_their_old_handling() {
     assert_eq!(parse_gfn_frame_header(&[0x81, 0, 0, 2, 0, 0, 0, 0]), Ok(None));
     assert_eq!(parse_gfn_frame_header(&[0x01]), Ok(None));
 }
+
+/// The parsed 0x202 length is only allowed to remove zero padding: a length that would cut real
+/// bytes, or that asks for more than arrived, keeps the whole frame as before the port, because no
+/// live capture of ours has proven the record's meaning yet.
+#[test]
+fn a_sender_length_that_would_cut_real_bytes_keeps_the_whole_frame() {
+    let picture = [0, 0, 1, 0x65, 0xaa, 0xbb, 0xcc];
+    for reported in [4_u32, 64] {
+        let mut records = Vec::new();
+        record(&mut records, 0x202, &reported.to_le_bytes());
+        let mut payload = extended_header([0x44, 0x33, 0x22, 0x11], &records);
+        payload.extend_from_slice(&picture);
+        let mut assembler = VideoAccessUnitAssembler::new(NvstVideoCodec::H264, 4096);
+        let frame = assembler.push(single_packet(8), 90_000, &payload).unwrap().unwrap();
+        assert_eq!(frame.bytes, picture, "reported {reported}");
+    }
+}

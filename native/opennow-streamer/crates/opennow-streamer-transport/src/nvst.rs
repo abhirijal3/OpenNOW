@@ -3178,6 +3178,10 @@ struct VideoAccessUnitAssembler {
     keyframe_hint: bool,
     last_packet_payload_length: Option<usize>,
     expected_access_unit_length: Option<usize>,
+    /// True when the length came from the legacy AV1 0x81 header, which was trusted before the
+    /// port; false when it came from the parsed 0x202 record, which only trims zero padding.
+    access_unit_length_strict: bool,
+    access_unit_length_unused_logged: bool,
     invalid_av1_length_logged: bool,
     header_fallback_logged: bool,
     first_start_payload_logged: bool,
@@ -3255,6 +3259,8 @@ impl VideoAccessUnitAssembler {
             keyframe_hint: false,
             last_packet_payload_length: None,
             expected_access_unit_length: None,
+            access_unit_length_strict: false,
+            access_unit_length_unused_logged: false,
             invalid_av1_length_logged: false,
             header_fallback_logged: false,
             first_start_payload_logged: false,
@@ -3298,6 +3304,7 @@ impl VideoAccessUnitAssembler {
         self.keyframe_hint = false;
         self.last_packet_payload_length = None;
         self.expected_access_unit_length = None;
+        self.access_unit_length_strict = false;
         self.bytes.clear();
     }
 
@@ -3339,6 +3346,7 @@ impl VideoAccessUnitAssembler {
                             .map(|length| usize::from(u16::from_le_bytes([length[0], length[1]])));
                     }
                     Some(0x81) => {
+                        self.access_unit_length_strict = true;
                         self.expected_access_unit_length = payload.get(16..20).map(|length| {
                             u32::from_le_bytes([length[0], length[1], length[2], length[3]])
                                 as usize
@@ -3390,7 +3398,25 @@ impl VideoAccessUnitAssembler {
         }
 
         let mut bytes = std::mem::take(&mut self.bytes);
-        if let Some(reported) = self.expected_access_unit_length {
+        if let Some(reported) = self.expected_access_unit_length
+            && !self.access_unit_length_strict
+        {
+            // The parsed 0x202 length only ever removes zero padding. If it would cut real bytes,
+            // or asks for more than arrived, the whole frame is kept as it was before the port and
+            // the mismatch is logged once, so an unexpected layout cannot drop or corrupt video.
+            let padding_only = reported > 0
+                && reported <= bytes.len()
+                && bytes[reported..].iter().all(|byte| *byte == 0);
+            if padding_only {
+                bytes.truncate(reported);
+            } else if !self.access_unit_length_unused_logged {
+                self.access_unit_length_unused_logged = true;
+                opennow_streamer_protocol::rlog!(Warn, "access_unit_length_unused", "codec={} reported={reported} available={} next=keep_whole_frame",
+                    self.codec.label(),
+                    bytes.len()
+                );
+            }
+        } else if let Some(reported) = self.expected_access_unit_length {
             if reported > 0 && reported <= bytes.len() {
                 bytes.truncate(reported);
             } else {

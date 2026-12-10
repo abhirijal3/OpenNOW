@@ -74,14 +74,14 @@ Ported from upstream on 2026-12-09, see `../../docs/upstream-sync-2026-12-09.md`
 
 Each is explained with an example and its tests in `../../docs/upstream-sync-2026-12-09.md` (items 13 to 22).
 
-- Video frame header parsed (`parse_gfn_frame_header`): size, extension and TLVs, access-unit length from record 0x202, `MalformedFrameHeader` on a bad header, one-time `frame_header_layout_unexpected` fallback for H.26x.
+- Video frame header parsed (`parse_gfn_frame_header`): size, extension and TLVs, `MalformedFrameHeader` on a bad header, one-time `frame_header_layout_unexpected` fallback for H.26x. The 0x202 access-unit length only trims zero padding; otherwise the whole frame is kept (`access_unit_length_unused`).
 - Discrete input waits in `nvst_input_delivery.rs` (256 messages or 64 KiB) when SCTP is over budget; motion is dropped while it waits; the stream stops only when the queue fills or the channel closes.
 - NACKs tracked per packet (at most 2048); overflow asks for a keyframe.
 - Reorder and FEC gaps time out from the receive loop's timer (`poll_recovery`), not only on the next packet.
 - On the bundle path the video startup timeout and frame watchdog start at PLAY (`video_clock_started at=play`).
 - RTSP failures named: `nvst-service-unavailable` (503), `nvst-signaling-forbidden` (401, 403), `nvst-network-failed` (control socket closed or reset), `nvst-signaling-rejected` (other 4xx on upgrade).
 - An unsupported `framePacing.feedbackMode` offer is ignored and our mode announced.
-- The bundle peer is CloudMatch's usage-17 entry when present (`bundle-route` log).
+- The bundle peer is still `mediaConnectionInfo`; the `bundle-route` log says whether CloudMatch's usage-17 entry differs (`usage17_differs=`).
 - GFN's 0x0112 also turns off the library's fallback 0x0203 reports.
 - Every bundle exit releases held HID devices and flushes for 50 ms before disconnecting.
 

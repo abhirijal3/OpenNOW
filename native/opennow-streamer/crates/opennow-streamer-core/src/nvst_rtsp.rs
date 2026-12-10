@@ -106,12 +106,27 @@ struct BundleEndpoint<'a> {
     source: &'static str,
 }
 
-/// The ICE/DTLS bundle peer, chosen the way GFN's `getBundlePortNumber` does: CloudMatch's
-/// BUNDLE entry (usage 17) wins over the VIDEO one (usage 2). Before, the peer was
-/// `mediaConnectionInfo`, the first usage-2-or-17 entry in array order, so an alliance seat that
-/// lists `{usage 2, port 17181}` before `{usage 17, port 17182}` got ICE and DTLS sent to its
-/// video NAT mapping and DTLS never completed. Ported from upstream 7ce3cd54.
+/// The ICE/DTLS bundle peer. `mediaConnectionInfo` stays first, because it is what every
+/// working session on our seats has used. Upstream (7ce3cd54) switched to CloudMatch's BUNDLE
+/// entry (usage 17) first, after alliance seats listed `{usage 2, port 17181}` before
+/// `{usage 17, port 17182}`; we do not run alliance seats and have no capture of our own seats'
+/// order, so usage 17 is used only when `mediaConnectionInfo` is missing, and the
+/// `bundle-route` log names any usage-17 entry that differs, so a live session can settle it.
 fn bundle_endpoint(context: &SessionContext) -> Option<BundleEndpoint<'_>> {
+    context
+        .session
+        .media_connection_info
+        .as_ref()
+        .map(|media| BundleEndpoint {
+            ip: &media.ip,
+            port: media.port,
+            source: "cloudmatch-media",
+        })
+        .or_else(|| usage17_endpoint(context))
+}
+
+/// CloudMatch's first valid BUNDLE entry (usage 17), the one GFN's own client prefers.
+fn usage17_endpoint(context: &SessionContext) -> Option<BundleEndpoint<'_>> {
     context
         .session
         .connection_info
@@ -127,17 +142,6 @@ fn bundle_endpoint(context: &SessionContext) -> Option<BundleEndpoint<'_>> {
                 port: connection.port,
                 source: "cloudmatch-bundle",
             })
-        })
-        .or_else(|| {
-            context
-                .session
-                .media_connection_info
-                .as_ref()
-                .map(|media| BundleEndpoint {
-                    ip: &media.ip,
-                    port: media.port,
-                    source: "cloudmatch-media",
-                })
         })
 }
 
@@ -1150,9 +1154,12 @@ fn prepare_on_endpoint(
         "INFO",
         "rtsps",
         &format!(
-            "bundle-route source={} port={} unified_socket={} server_bundle_port={} connection_usages=[{}]",
+            "bundle-route source={} port={} usage17_differs={} unified_socket={} server_bundle_port={} connection_usages=[{}]",
             bundle_endpoint.map_or("setup", |endpoint| endpoint.source),
             bundle_endpoint.map_or(0, |endpoint| endpoint.port),
+            usage17_endpoint(context).is_some_and(|usage17| {
+                bundle_endpoint.is_some_and(|chosen| (chosen.ip, chosen.port) != (usage17.ip, usage17.port))
+            }),
             sdp_attribute(&describe.body, "general.enableUnifiedSocket").unwrap_or_default(),
             sdp_attribute(&describe.body, "general.serverBundlePort").unwrap_or_default(),
             connection_usage_summary(context),
@@ -2517,7 +2524,7 @@ mod tests {
     }
 
     #[test]
-    fn bundle_peer_prefers_the_cloudmatch_bundle_mapping_over_video() {
+    fn bundle_peer_keeps_media_connection_info_and_falls_back_to_usage_17() {
         let mut context = context();
         context.session.media_connection_info = Some(
             serde_json::from_value(json!({"ip":"203.0.113.2","port":17181,"usage":2})).unwrap(),
@@ -2532,17 +2539,19 @@ mod tests {
             ]))
             .unwrap(),
         );
-        let endpoint = bundle_endpoint(&context).expect("bundle endpoint");
-        assert_eq!((endpoint.ip, endpoint.port), ("203.0.113.2", 17182));
-        assert_eq!(endpoint.source, "cloudmatch-bundle");
+        let endpoint = bundle_endpoint(&context).expect("media endpoint");
+        assert_eq!((endpoint.ip, endpoint.port), ("203.0.113.2", 17181), "what working sessions use today");
+        assert_eq!(endpoint.source, "cloudmatch-media");
+        let usage17 = usage17_endpoint(&context).expect("usage 17");
+        assert_eq!((usage17.ip, usage17.port), ("203.0.113.2", 17182), "hostnames and port 0 are skipped");
         assert_eq!(connection_usage_summary(&context), "2:17181,17:17999,17:0,17:17182,16:322");
 
-        context.session.connection_info = None;
-        let endpoint = bundle_endpoint(&context).expect("media endpoint");
-        assert_eq!((endpoint.ip, endpoint.port), ("203.0.113.2", 17181));
-        assert_eq!(endpoint.source, "cloudmatch-media");
-
         context.session.media_connection_info = None;
+        let endpoint = bundle_endpoint(&context).expect("usage 17 fallback");
+        assert_eq!((endpoint.ip, endpoint.port), ("203.0.113.2", 17182));
+        assert_eq!(endpoint.source, "cloudmatch-bundle");
+
+        context.session.connection_info = None;
         assert!(bundle_endpoint(&context).is_none());
     }
 
