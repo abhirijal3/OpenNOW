@@ -41,7 +41,7 @@ pub(crate) struct KeepaliveSendHealth {
 
 /// `ENOBUFS`: Linux is the only target; the macOS value keeps tests building on a Mac.
 #[cfg(target_os = "linux")]
-const ENOBUFS: i32 = ENOBUFS;
+const ENOBUFS: i32 = libc::ENOBUFS;
 #[cfg(not(target_os = "linux"))]
 const ENOBUFS: i32 = 55;
 
