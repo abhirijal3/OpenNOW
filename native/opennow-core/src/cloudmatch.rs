@@ -3801,6 +3801,17 @@ mod tests {
         service.stop(&json!({"sessionId":"fresh-seat"}), &json!({}), &conflict_auth(), "device")
     }
 
+    /// The contract a caller must follow: a core started only to stop one seat (the POP
+    /// controller's `stop_seat`, which gets a brand-new core per call) does not know where that
+    /// seat lives until `session.remote.list` has found it, so a bare stop is refused.
+    #[test]
+    fn a_fresh_core_cannot_stop_a_seat_it_has_not_listed() {
+        let service = CloudMatchService::new(Client::new());
+        let refused = stop_seat(&service).unwrap_err();
+        assert_eq!(refused.code, "invalid_params");
+        assert_eq!(refused.message, "No active session control endpoint");
+    }
+
     #[test]
     fn a_failed_cleanup_is_retried_after_discovery_finds_the_seat_again() {
         let directory = tempfile::tempdir().unwrap();
