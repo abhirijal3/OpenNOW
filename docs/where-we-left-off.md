@@ -2,7 +2,15 @@
 
 Only the current checkpoint lives here. Earlier checkpoints are compacted into `history.md`; what is still open is in `integration-open-work.md` and `findings.md`.
 
-## Current checkpoint: December 9, 2026 (Claude)
+## Current checkpoint for December 15, 2026 (Codex)
+
+On main ae319e0f added conflict logging and tests in cloudmatch.rs, the core README and docs updates. Local and uncommitted. Identity, retry and session behavior stay unchanged. No background jobs or live calls.
+
+Ran `cargo test --offline --locked --manifest-path native/opennow-core/Cargo.toml` with filter `create_conflicts_preserve_resumable_details_for_one_discovery` before and after (zero then five warnings) and unfiltered (316 + 2 + 3 + 1 passed). The controller parsed all five lines exactly. In protocol/pop-controller Node 26.15.0 `node --test --test-timeout=30000 test/lines.test.ts test/session-lines.test.ts` passed 20 with loopback after stopping the stalled sandbox run. Logs under /private/tmp/linode-log.GH923U. No streamer or wire changes.
+
+Next include this core in a reviewed POP release and verify ingest on a future conflict. No real game without Abhi's approval. The December 15 conflict scope remains unknown.
+
+## December 9, 2026 (Claude)
 
 December 9, 2026 (Claude, upstream OpenNOW sync, branch `upstream-port-2026-12-09`, now COMMITTED and PUSHED, see below): Abhi asked to pull the public OpenNOW repo into a branch and bring over what helps a protocol-only library. Done: fetched `upstream`; local branch `upstream-main` tracks upstream/main f06f42b8 (266 commits since our fork point bee18c11). Triaged the ~90 commits touching core or streamer and hand-ported five onto `upstream-port-2026-12-09` (from main 7a23bf4b): CloudMatch error codes read in every form and shown in hex (fixes a missed `session_capacity_unavailable` when the code arrives as a negative signed number; regression test fails on old code), queue position prefers `seatSetupInfo`, network errors name dns/connect/tls/timeout, ANNOUNCE returns GFN's signed `videoSplitEncodeStripsPerFrame`, and transient keepalive send failures (EINTR, EAGAIN, ENOBUFS) are tolerated for one media timeout instead of stopping the stream. Validation on macOS only: `cargo test --manifest-path native/opennow-core/Cargo.toml` 299+2+3+1 pass; `cargo test --manifest-path native/opennow-streamer/Cargo.toml --workspace` 579 pass (log `/private/tmp/claude-501/s/480753374996/scratchpad/streamer-workspace.log`). Not run on Linux, no clippy (not installed), no live GFN session. Nothing committed or pushed; protocol `docs/v2/opennow-library.md` not updated yet (do it at merge). Open: Abhi's yes on five proposed blueprint rules (text in `docs/upstream-sync-2026-12-09.md`) before merge; Linux test run; split-encode and keepalive changes need a live session to prove; chroma 0/1 conflict and 0x0104/0x0105 forwarding are in `findings.md`. Next: Abhi reviews the branch, then commit, Linux tests, rule ids, merge to main. No background process running.
 

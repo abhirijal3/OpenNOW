@@ -31,3 +31,7 @@ Bugs noticed, failure scenarios that deserve a test, and improvements worth maki
 - **Bundle peer order on our seats is unproven.** The `bundle-route` line now logs `usage17_differs=`; read it from the next live session's `v2pop.log` to decide whether to adopt upstream's usage-17-first order (`upstream-sync-2026-12-09.md` item 20).
 - **The parsed 0x202 access-unit length is unproven on our seats.** It only trims zero padding now; an `access_unit_length_unused` warning in a live `v2pop.log` means the record means something else on our seats.
 
+
+### 2026-12-15
+
+The new cloudmatch_conflict line preserves explicit scope. Session 52 predates it. Check delivery after the box goes idle on the next naturally occurring conflict. A code alone cannot prove a device limit.

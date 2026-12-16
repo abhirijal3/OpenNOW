@@ -4,6 +4,8 @@ Index of this repo's docs. Read the one line that matches your task, open only t
 changed doc gets a line here in the same turn. The protocol side's index is
 `~/Documents/Rasbari/protocol/docs/v2/README.md`.
 
+- `../native/opennow-core/README.md` covers conflict categories, delivery and tests. Read on a refused second start. See `findings.md` for evidence gaps and `where-we-left-off.md` for validation.
+
 ## Current state
 
 - `where-we-left-off.md`: the current checkpoint only, plus the few items still open from earlier ones. Read first when resuming work.

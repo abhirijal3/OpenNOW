@@ -901,9 +901,17 @@ impl CloudMatchService {
         base: &Url,
         auth: &AuthSession,
     ) -> Option<ServiceError> {
-        if status == reqwest::StatusCode::UNAUTHORIZED || !is_session_conflict(payload) {
+        if status == reqwest::StatusCode::UNAUTHORIZED {
             return None;
         }
+        let category = session_conflict_category(payload)?;
+        crate::rlog::rlog!(
+            Warn,
+            "cloudmatch_conflict",
+            "category={} http={}",
+            category,
+            status.as_u16()
+        );
         let sessions = payload["otherUserSessions"]
             .as_array()
             .into_iter()
@@ -2173,17 +2181,29 @@ fn validate_cloudmatch_response(
     Ok(payload)
 }
 
-fn is_session_conflict(payload: &Value) -> bool {
-    value_i64(&payload["requestStatus"]["statusCode"]) == Some(11)
-        || payload["requestStatus"]["statusDescription"]
-            .as_str()
-            .is_some_and(|description| description.to_ascii_uppercase().contains("SESSION_LIMIT"))
-        || [
-            &payload["requestStatus"]["unifiedErrorCode"],
-            &payload["session"]["errorCode"],
-        ]
+/// POPSW-21, POPCTL-20. Keep the reason bounded even when a description contains private data.
+fn session_conflict_category(payload: &Value) -> Option<&'static str> {
+    let status = &payload["requestStatus"];
+    let description = status["statusDescription"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    match description.split_ascii_whitespace().next() {
+        Some("SESSION_LIMIT_PER_DEVICE_EXCEEDED_STATUS") => return Some("device_limit"),
+        Some("SESSION_LIMIT_PER_ACCOUNT_EXCEEDED_STATUS") => return Some("account_limit"),
+        Some("SESSION_LIMIT_PER_USER_EXCEEDED_STATUS") => return Some("user_limit"),
+        _ => {}
+    }
+    if [&status["unifiedErrorCode"], &payload["session"]["errorCode"]]
         .iter()
         .any(|code| gfn_error_code(code) == Some(0x4AF1201E))
+    {
+        return Some("code_4af1201e");
+    }
+    if description.contains("SESSION_LIMIT") {
+        return Some("session_limit");
+    }
+    (value_i64(&status["statusCode"]) == Some(11)).then_some("status_11")
 }
 
 /// Reads a GFN error code in every form CloudMatch sends it: a number (unsigned, or the same
@@ -3304,8 +3324,11 @@ mod tests {
             assert!(error.message.ends_with("(Error code: 0x8A960000)"), "{}", error.message);
         }
         let conflict = json!({"requestStatus":{"statusCode":3},"session":{"errorCode":1257316382_i64}});
-        assert!(is_session_conflict(&conflict));
-        assert!(is_session_conflict(&json!({"session":{"errorCode":"0X4af1201e"}})));
+        assert_eq!(session_conflict_category(&conflict), Some("code_4af1201e"));
+        assert_eq!(
+            session_conflict_category(&json!({"session":{"errorCode":"0X4af1201e"}})),
+            Some("code_4af1201e")
+        );
     }
 
     #[test]
@@ -4407,6 +4430,31 @@ mod tests {
     }
 
     #[test]
+    fn popsw_21_popctl_20_conflict_categories_never_include_private_fields() {
+        for (description, expected) in [
+            ("SESSION_LIMIT_PER_DEVICE_EXCEEDED_STATUS 4AF1201E", "device_limit"),
+            ("session_limit_per_account_exceeded_status", "account_limit"),
+            ("SESSION_LIMIT_PER_USER_EXCEEDED_STATUS", "user_limit"),
+            ("SESSION_LIMIT_PER_DEVICE_EXCEEDED_STATUS_UNKNOWN", "session_limit"),
+            ("SESSION_LIMIT", "session_limit"),
+            ("unknown", "status_11"),
+        ] {
+            let payload = json!({
+                "requestStatus": {
+                    "statusCode": "11",
+                    "statusDescription": format!("{description} private-data")
+                },
+                "otherUserSessions": [{"sessionId": "private-seat"}]
+            });
+            assert_eq!(session_conflict_category(&payload), Some(expected));
+        }
+        assert_eq!(
+            session_conflict_category(&json!({"requestStatus":{"unifiedErrorCode":"4AF1201E"}})),
+            Some("code_4af1201e")
+        );
+    }
+
+    #[test]
     fn conflict_detection_supports_vendor_codes_and_preserves_unauthorized_responses() {
         for payload in [
             json!({"requestStatus":{"statusCode":"11"}}),
@@ -4414,7 +4462,7 @@ mod tests {
             json!({"requestStatus":{"unifiedErrorCode":"4AF1201E"}}),
             json!({"session":{"errorCode":0x4AF1201E_i64}}),
         ] {
-            assert!(is_session_conflict(&payload));
+            assert!(session_conflict_category(&payload).is_some());
             let service = CloudMatchService::new(Client::new());
             let auth = conflict_auth();
             let base = trusted_cloudmatch_base(DEFAULT_STREAMING_BASE).unwrap();
@@ -4428,9 +4476,9 @@ mod tests {
                 .unwrap_err();
             assert_eq!(error.code, "http_unauthorized");
         }
-        assert!(!is_session_conflict(
+        assert!(session_conflict_category(
             &json!({"requestStatus":{"statusCode":4,"statusDescription":"INTERNAL_ERROR_STATUS"}})
-        ));
+        ).is_none());
     }
 
     #[test]
